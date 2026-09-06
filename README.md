@@ -4,11 +4,17 @@ Single-player now, server-ready sim. Low-poly 3D farm: plow → plant → water 
 
 ## Quickstart
 
+Run directly using the launcher script (auto-builds if needed):
+```sh
+./scripts/run.sh
+# or with flags: ./scripts/run.sh --frames=300
+```
+
+Or build and run manually:
 ```sh
 mvn clean verify
 java -XX:+UseG1GC -Xms1g -Xmx1g -jar cropfall-client/target/cropfall-client-*.jar
 # macOS: add -XstartOnFirstThread
-# smoke test (N frames then exit): java -jar cropfall-client/target/cropfall-client-*.jar --frames=300
 ```
 
 Saves: `~/.cropfall/cropfall.save.json` (+ `.bak`). Automatically migrates legacy `~/.farmville-clone/farm.save.json` if found.
