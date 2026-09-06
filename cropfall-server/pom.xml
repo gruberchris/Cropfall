@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.chrisgruber.cropfall</groupId>
+        <artifactId>cropfall</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>cropfall-server</artifactId>
+    <packaging>jar</packaging>
+    <name>Cropfall Server (stub for future authoritative server)</name>
+    <description>Stub only in v1. Carries protocol sketch; no netcode yet.</description>
+    <dependencies>
+        <dependency>
+            <groupId>org.chrisgruber.cropfall</groupId>
+            <artifactId>cropfall-common</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+    </dependencies>
+</project>

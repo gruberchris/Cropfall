@@ -1,0 +1,625 @@
+package org.chrisgruber.cropfall.client.ui;
+
+import org.chrisgruber.cropfall.client.engine.InputState;
+import org.chrisgruber.cropfall.client.engine.InputState.Tool;
+import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
+import org.chrisgruber.cropfall.common.sim.CropType;
+import org.chrisgruber.cropfall.common.sim.FarmState;
+import org.chrisgruber.cropfall.common.sim.Plot;
+
+/**
+ * Procedural in-engine 2D HUD builder.
+ * Generates orthographic screen-space quads for:
+ * - Top status bar: Coins, Level & XP progress, Active Tool mode, and Day/Night Clock
+ * - Bottom-left: Active Seed & Crop selector card
+ * - Bottom-center: 5-slot interactive hotbar + Quick Controls legend strip
+ * - Bottom-right: Selected Plot inspector card (status, crop, water, timer, action prompt)
+ */
+public final class HudBuilder {
+    public static final int SLOT_W = 84;
+    public static final int SLOT_H = 74;
+    public static final int SLOT_GAP = 12;
+    public static final int TOTAL_SLOTS = 5;
+    public static final int HOTBAR_TOTAL_W = TOTAL_SLOTS * SLOT_W + (TOTAL_SLOTS - 1) * SLOT_GAP;
+
+    private static final int MAX_HUD_QUADS = 1200;
+
+    private HudBuilder() {}
+
+    public static int hotbarStartX(int screenW) {
+        return Math.max(10, (screenW - HOTBAR_TOTAL_W) / 2);
+    }
+
+    public static int hotbarStartY(int screenH) {
+        return Math.max(10, screenH - SLOT_H - 18);
+    }
+
+    /** Returns clicked hotbar slot index (0..4) or -1 if mouse is outside hotbar. */
+    public static int getClickedSlot(double mx, double my, int screenW, int screenH) {
+        int startX = hotbarStartX(screenW);
+        int startY = hotbarStartY(screenH);
+        if (my < startY || my > startY + SLOT_H) return -1;
+        for (int i = 0; i < TOTAL_SLOTS; i++) {
+            int sx = startX + i * (SLOT_W + SLOT_GAP);
+            if (mx >= sx && mx <= sx + SLOT_W) return i;
+        }
+        return -1;
+    }
+
+    public static FarmMeshBuilder.MeshData build(int screenW, int screenH, FarmState farm,
+                                                 InputState input, long nowMillis) {
+        float[] v = new float[MAX_HUD_QUADS * 4 * FarmMeshBuilder.VERTEX_FLOATS];
+        int[] idx = new int[MAX_HUD_QUADS * 6];
+        int[] cursor = {0, 0};
+
+        // 1. Top Status Bar: Coins, Level, XP, Active Tool, Clock
+        buildTopBar(v, idx, cursor, screenW, screenH, farm, input, nowMillis);
+
+        // 2. Bottom-Left: Selected Seed / Crop Selector Card
+        buildSeedCard(v, idx, cursor, screenW, screenH, input);
+
+        // 3. Bottom-Center: Hotbar + Quick Controls Legend
+        buildHotbarAndControls(v, idx, cursor, screenW, screenH, input, farm);
+
+        // 4. Bottom-Right: Selected Plot Inspector Card
+        buildPlotInspectorCard(v, idx, cursor, screenW, screenH, farm, input, nowMillis);
+
+        // Trim unused vertices/indices
+        float[] vv = new float[cursor[0]];
+        System.arraycopy(v, 0, vv, 0, cursor[0]);
+        int[] ii = new int[cursor[1]];
+        System.arraycopy(idx, 0, ii, 0, cursor[1]);
+        return new FarmMeshBuilder.MeshData(vv, ii);
+    }
+
+    // ---- 1. Top Status Bar ----
+
+    private static void buildTopBar(float[] v, int[] idx, int[] cursor, int sw, int sh,
+                                    FarmState farm, InputState input, long nowMillis) {
+        int barY = 14;
+        int barH = 38;
+
+        // --- COINS PANEL (Top Left) ---
+        int coinX = 20, coinW = 150;
+        emitRect(v, idx, cursor, coinX, barY, coinW, barH, 0.08f, 0.10f, 0.14f);
+        emitBorder(v, idx, cursor, coinX, barY, coinW, barH, 2, 0.25f, 0.30f, 0.38f);
+        emitDiamond(v, idx, cursor, coinX + 18, barY + 19, 10, 1.0f, 0.82f, 0.15f);
+        emitDiamond(v, idx, cursor, coinX + 18, barY + 19, 5, 0.85f, 0.65f, 0.10f);
+        emitText(v, idx, cursor, "$" + farm.coins, coinX + 36, barY + 11, 15, 1.0f, 0.88f, 0.25f);
+
+        // --- LEVEL & XP PANEL (Top Center-Left) ---
+        int xpX = 180, xpW = 230;
+        emitRect(v, idx, cursor, xpX, barY, xpW, barH, 0.08f, 0.10f, 0.14f);
+        emitBorder(v, idx, cursor, xpX, barY, xpW, barH, 2, 0.25f, 0.30f, 0.38f);
+        // Level Badge
+        emitRect(v, idx, cursor, xpX + 6, barY + 6, 64, 26, 0.18f, 0.30f, 0.55f);
+        emitText(v, idx, cursor, "L" + farm.level, xpX + 16, barY + 11, 15, 0.95f, 0.95f, 1.0f);
+        // XP Progress Bar Trough
+        int pTroughX = xpX + 76, pTroughY = barY + 12, pTroughW = 144, pTroughH = 14;
+        emitRect(v, idx, cursor, pTroughX, pTroughY, pTroughW, pTroughH, 0.14f, 0.16f, 0.20f);
+        // XP Fill
+        float xpProgress = (farm.xp % 100) / 100.0f;
+        int fillW = (int) (pTroughW * Math.min(1.0f, Math.max(0.05f, xpProgress)));
+        emitRect(v, idx, cursor, pTroughX, pTroughY, fillW, pTroughH, 0.20f, 0.82f, 0.35f);
+        emitBorder(v, idx, cursor, pTroughX, pTroughY, pTroughW, pTroughH, 1, 0.35f, 0.40f, 0.48f);
+
+        // --- ACTIVE TOOL / MODE PILL (Top Center) ---
+        String toolStr = activeToolLabel(input);
+        int toolTextSize = 13;
+        int textW = textWidth(toolStr, toolTextSize);
+        int toolW = Math.max(260, textW + 48); // 24px padding on each side
+        int toolX = (sw - toolW) / 2;
+        emitRect(v, idx, cursor, toolX, barY, toolW, barH, 0.08f, 0.11f, 0.16f);
+        emitBorder(v, idx, cursor, toolX, barY, toolW, barH, 2, 0.28f, 0.52f, 0.82f);
+        emitCenteredText(v, idx, cursor, toolStr, toolX, barY, toolW, barH, toolTextSize, 0.45f, 0.95f, 1.0f);
+
+        // --- DAY/NIGHT CLOCK PANEL (Top Right) ---
+        int clockW = 140;
+        int clockX = sw - clockW - 20;
+        emitRect(v, idx, cursor, clockX, barY, clockW, barH, 0.08f, 0.10f, 0.14f);
+        emitBorder(v, idx, cursor, clockX, barY, clockW, barH, 2, 0.25f, 0.30f, 0.38f);
+        // Sun / Moon Icon
+        float t = (nowMillis % 120_000L) / 120_000.0f;
+        double angle = 2.0 * Math.PI * (t - 0.25);
+        boolean isDay = Math.sin(angle) > 0;
+        if (isDay) {
+            emitDiamond(v, idx, cursor, clockX + 18, barY + 19, 9, 1.0f, 0.88f, 0.20f);
+            emitDiamond(v, idx, cursor, clockX + 18, barY + 19, 4, 1.0f, 0.65f, 0.10f);
+        } else {
+            emitDiamond(v, idx, cursor, clockX + 18, barY + 19, 8, 0.70f, 0.85f, 1.0f);
+            emitDiamond(v, idx, cursor, clockX + 16, barY + 19, 6, 0.08f, 0.10f, 0.14f);
+        }
+        int totalMinutes = (int) (t * 24 * 60);
+        int hours = (totalMinutes / 60) % 24;
+        int minutes = totalMinutes % 60;
+        String timeStr = String.format("%02d:%02d", hours, minutes);
+        emitText(v, idx, cursor, timeStr, clockX + 40, barY + 11, 15, 0.90f, 0.92f, 0.95f);
+    }
+
+    private static String activeToolLabel(InputState input) {
+        return switch (input.tool) {
+            case PLOW -> "TOOL: PLOW [1]";
+            case PLANT -> "TOOL: PLANT " + input.crop.displayName.toUpperCase();
+            case WATER -> "TOOL: WATER [SPACE]";
+            case HARVEST -> "TOOL: HARVEST [5]";
+            case ACT -> "TOOL: SMART ACT [SPACE]";
+        };
+    }
+
+    // ---- 2. Bottom-Left: Selected Seed / Crop Selector Card ----
+
+    private static void buildSeedCard(float[] v, int[] idx, int[] cursor, int sw, int sh,
+                                      InputState input) {
+        int cardX = 20;
+        int cardY = hotbarStartY(sh);
+        int cardW = 200;
+        int cardH = SLOT_H;
+
+        // Card background & double border
+        emitRect(v, idx, cursor, cardX, cardY, cardW, cardH, 0.09f, 0.11f, 0.16f);
+        emitBorder(v, idx, cursor, cardX, cardY, cardW, cardH, 2, 0.28f, 0.36f, 0.48f);
+
+        // Header: SEED [C] TO CYCLE
+        emitRect(v, idx, cursor, cardX + 4, cardY + 4, cardW - 8, 18, 0.14f, 0.18f, 0.26f);
+        emitText(v, idx, cursor, "SEED [C] TO CYCLE", cardX + 10, cardY + 8, 10, 0.55f, 0.80f, 1.0f);
+
+        // Crop Display Name
+        CropType crop = input.crop;
+        emitText(v, idx, cursor, crop.displayName.toUpperCase(), cardX + 12, cardY + 28, 15, 1.0f, 0.88f, 0.25f);
+
+        // Crop Cost & Level Requirement
+        String info = "$" + crop.seedCost + " | LVL " + crop.requiredLevel;
+        emitText(v, idx, cursor, info, cardX + 12, cardY + 50, 11, 0.75f, 0.82f, 0.90f);
+
+        // Mini preview icon on the right side
+        emitMiniCropIcon(v, idx, cursor, crop, cardX + cardW - 32, cardY + 44);
+    }
+
+    private static void emitMiniCropIcon(float[] v, int[] idx, int[] cursor, CropType crop, int cx, int cy) {
+        switch (crop) {
+            case WHEAT -> {
+                emitRect(v, idx, cursor, cx - 3, cy - 8, 2, 16, 0.92f, 0.78f, 0.22f);
+                emitRect(v, idx, cursor, cx + 3, cy - 6, 2, 16, 0.92f, 0.78f, 0.22f);
+                emitDiamond(v, idx, cursor, cx - 2, cy - 10, 4, 0.98f, 0.86f, 0.28f);
+                emitDiamond(v, idx, cursor, cx + 4, cy - 8, 4, 0.98f, 0.86f, 0.28f);
+            }
+            case CARROT -> {
+                emitRect(v, idx, cursor, cx - 3, cy - 2, 6, 12, 1.0f, 0.52f, 0.10f);
+                emitRect(v, idx, cursor, cx - 5, cy - 8, 10, 6, 0.16f, 0.72f, 0.20f);
+            }
+            case PUMPKIN -> {
+                emitRect(v, idx, cursor, cx - 8, cy - 4, 16, 12, 0.96f, 0.48f, 0.08f);
+                emitRect(v, idx, cursor, cx - 1, cy - 8, 3, 4, 0.35f, 0.55f, 0.18f);
+            }
+        }
+    }
+
+    // ---- 3. Bottom-Center: Hotbar + Quick Controls Legend ----
+
+    private static void buildHotbarAndControls(float[] v, int[] idx, int[] cursor, int sw, int sh,
+                                               InputState input, FarmState farm) {
+        int startX = hotbarStartX(sw);
+        int startY = hotbarStartY(sh);
+
+        // --- Controls Legend Strip (directly above hotbar) ---
+        String legend = "1-5 TOOL | C CROP | TAB SEL | SPACE ACT | H HARVEST ALL";
+        int legSize = 10;
+        int legTw = textWidth(legend, legSize);
+        int stripW = Math.max(HOTBAR_TOTAL_W + 40, legTw + 24);
+        int stripX = (sw - stripW) / 2;
+        int stripY = startY - 24;
+        int stripH = 18;
+        emitRect(v, idx, cursor, stripX, stripY, stripW, stripH, 0.06f, 0.08f, 0.11f);
+        emitBorder(v, idx, cursor, stripX, stripY, stripW, stripH, 1, 0.20f, 0.26f, 0.35f);
+        emitCenteredText(v, idx, cursor, legend, stripX, stripY, stripW, stripH, legSize, 0.65f, 0.75f, 0.88f);
+
+        // --- 5 Interactive Hotbar Slots ---
+        for (int i = 0; i < TOTAL_SLOTS; i++) {
+            int sx = startX + i * (SLOT_W + SLOT_GAP);
+            boolean active = isSlotActive(i, input);
+
+            if (active) {
+                emitRect(v, idx, cursor, sx, startY, SLOT_W, SLOT_H, 0.22f, 0.26f, 0.36f);
+                emitBorder(v, idx, cursor, sx, startY, SLOT_W, SLOT_H, 3, 1.0f, 0.85f, 0.20f);
+            } else {
+                emitRect(v, idx, cursor, sx, startY, SLOT_W, SLOT_H, 0.10f, 0.12f, 0.16f);
+                emitBorder(v, idx, cursor, sx, startY, SLOT_W, SLOT_H, 2, 0.26f, 0.30f, 0.38f);
+            }
+
+            // Key Number Badge: [1] .. [5]
+            emitRect(v, idx, cursor, sx + 5, startY + 5, 18, 18, 0.06f, 0.08f, 0.10f);
+            emitText(v, idx, cursor, String.valueOf(i + 1), sx + 9, startY + 7, 13,
+                    active ? 1.0f : 0.70f, active ? 0.90f : 0.75f, active ? 0.30f : 0.80f);
+
+            // Slot Icon in Center
+            int iconCx = sx + SLOT_W / 2;
+            int iconCy = startY + 35;
+            emitSlotIcon(v, idx, cursor, i, iconCx, iconCy);
+
+            // Slot Label at Bottom
+            String label = slotLabel(i);
+            emitCenteredText(v, idx, cursor, label, sx, startY + 52, SLOT_W, 16, 11,
+                    active ? 1.0f : 0.80f, active ? 0.95f : 0.82f, active ? 0.35f : 0.85f);
+        }
+    }
+
+    private static boolean isSlotActive(int slot, InputState input) {
+        if (slot == 0) return input.tool == Tool.PLOW;
+        if (slot == 1) return input.tool == Tool.PLANT && input.crop == CropType.WHEAT;
+        if (slot == 2) return input.tool == Tool.PLANT && input.crop == CropType.CARROT;
+        if (slot == 3) return input.tool == Tool.PLANT && input.crop == CropType.PUMPKIN;
+        if (slot == 4) return input.tool == Tool.HARVEST || input.tool == Tool.ACT;
+        return false;
+    }
+
+    private static String slotLabel(int slot) {
+        return switch (slot) {
+            case 0 -> "PLOW";
+            case 1 -> "WHEAT";
+            case 2 -> "CARROT";
+            case 3 -> "PUMPKIN";
+            case 4 -> "HARVEST";
+            default -> "";
+        };
+    }
+
+    private static void emitSlotIcon(float[] v, int[] idx, int[] cursor, int slot, int cx, int cy) {
+        switch (slot) {
+            case 0 -> {
+                emitRect(v, idx, cursor, cx - 10, cy - 8, 4, 18, 0.55f, 0.38f, 0.18f);
+                emitRect(v, idx, cursor, cx - 6, cy + 4, 16, 5, 0.75f, 0.78f, 0.82f);
+            }
+            case 1 -> {
+                emitRect(v, idx, cursor, cx - 6, cy - 8, 3, 16, 0.92f, 0.78f, 0.22f);
+                emitRect(v, idx, cursor, cx + 2, cy - 6, 3, 16, 0.92f, 0.78f, 0.22f);
+                emitDiamond(v, idx, cursor, cx - 5, cy - 10, 5, 0.98f, 0.86f, 0.28f);
+                emitDiamond(v, idx, cursor, cx + 3, cy - 8, 5, 0.98f, 0.86f, 0.28f);
+            }
+            case 2 -> {
+                emitRect(v, idx, cursor, cx - 5, cy - 2, 10, 14, 1.0f, 0.52f, 0.10f);
+                emitRect(v, idx, cursor, cx - 3, cy + 12, 6, 4, 1.0f, 0.52f, 0.10f);
+                emitRect(v, idx, cursor, cx - 7, cy - 9, 14, 7, 0.16f, 0.72f, 0.20f);
+            }
+            case 3 -> {
+                emitRect(v, idx, cursor, cx - 11, cy - 5, 22, 16, 0.96f, 0.48f, 0.08f);
+                emitRect(v, idx, cursor, cx - 14, cy - 3, 28, 12, 0.96f, 0.48f, 0.08f);
+                emitRect(v, idx, cursor, cx - 2, cy - 11, 4, 6, 0.35f, 0.55f, 0.18f);
+            }
+            case 4 -> {
+                emitDiamond(v, idx, cursor, cx, cy, 11, 1.0f, 0.85f, 0.18f);
+                emitDiamond(v, idx, cursor, cx, cy, 6, 1.0f, 0.95f, 0.50f);
+            }
+        }
+    }
+
+    // ---- 4. Bottom-Right: Selected Plot Inspector Card ----
+
+    private static void buildPlotInspectorCard(float[] v, int[] idx, int[] cursor, int sw, int sh,
+                                               FarmState farm, InputState input, long nowMillis) {
+        int cardW = 250;
+        int cardH = SLOT_H;
+        int cardX = sw - cardW - 20;
+        int cardY = hotbarStartY(sh);
+
+        emitRect(v, idx, cursor, cardX, cardY, cardW, cardH, 0.09f, 0.11f, 0.16f);
+        emitBorder(v, idx, cursor, cardX, cardY, cardW, cardH, 2, 0.28f, 0.36f, 0.48f);
+
+        if (!input.hasSelection || input.selX < 0 || input.selX >= farm.width
+                || input.selZ < 0 || input.selZ >= farm.depth) {
+            emitRect(v, idx, cursor, cardX + 4, cardY + 4, cardW - 8, 18, 0.14f, 0.18f, 0.26f);
+            emitText(v, idx, cursor, "PLOT INSPECTOR", cardX + 10, cardY + 8, 10, 0.55f, 0.80f, 1.0f);
+            emitText(v, idx, cursor, "NO SELECTION", cardX + 12, cardY + 28, 14, 0.65f, 0.70f, 0.80f);
+            emitText(v, idx, cursor, "CLICK TILE OR TAB", cardX + 12, cardY + 50, 11, 0.45f, 0.55f, 0.68f);
+            return;
+        }
+
+        int px = input.selX;
+        int pz = input.selZ;
+        Plot plot = farm.plot(px, pz);
+
+        // Header: PLOT [X, Z]
+        emitRect(v, idx, cursor, cardX + 4, cardY + 4, cardW - 8, 18, 0.14f, 0.18f, 0.26f);
+        String head = "PLOT [" + px + "," + pz + "]";
+        emitText(v, idx, cursor, head, cardX + 10, cardY + 8, 10, 0.55f, 0.80f, 1.0f);
+
+        switch (plot.state) {
+            case GRASS -> {
+                emitText(v, idx, cursor, "GRASS", cardX + 12, cardY + 28, 14, 0.30f, 0.85f, 0.40f);
+                emitText(v, idx, cursor, "[SPACE] TO PLOW", cardX + 12, cardY + 50, 11, 0.90f, 0.92f, 0.95f);
+            }
+            case PLOWED -> {
+                emitText(v, idx, cursor, "TILLED SOIL", cardX + 12, cardY + 28, 14, 0.90f, 0.70f, 0.35f);
+                emitText(v, idx, cursor, "[SPACE] PLANT " + input.crop.displayName.toUpperCase(),
+                        cardX + 12, cardY + 50, 11, 1.0f, 0.88f, 0.25f);
+            }
+            case GROWING -> {
+                String cropName = plot.crop != null ? plot.crop.displayName.toUpperCase() : "CROP";
+                String water = plot.watered ? "[W]" : "[DRY]";
+                float wr = plot.watered ? 0.35f : 1.0f;
+                float wg = plot.watered ? 0.80f : 0.75f;
+                float wb = plot.watered ? 1.0f : 0.25f;
+
+                emitText(v, idx, cursor, cropName + " " + water, cardX + 12, cardY + 28, 13, wr, wg, wb);
+                long remSec = Math.max(0, (plot.readyAtMillis - nowMillis + 999) / 1000);
+                String timeText;
+                if (remSec > 86400) {
+                    timeText = ">24H TO READY";
+                } else if (remSec >= 60) {
+                    timeText = (remSec / 60) + "M " + (remSec % 60) + "S TO READY";
+                } else {
+                    timeText = remSec + "S TO READY";
+                }
+                emitText(v, idx, cursor, timeText, cardX + 12, cardY + 50, 11,
+                        0.85f, 0.90f, 0.95f);
+            }
+            case READY -> {
+                long yield = plot.crop != null ? plot.crop.yieldCoins : 0;
+                emitText(v, idx, cursor, "READY TO HARVEST", cardX + 12, cardY + 28, 13, 1.0f, 0.85f, 0.20f);
+                emitText(v, idx, cursor, "[SPACE] +" + yield + " COINS", cardX + 12, cardY + 50, 11,
+                        0.95f, 0.95f, 1.0f);
+            }
+            case WITHERED -> {
+                emitText(v, idx, cursor, "WITHERED (DEAD)", cardX + 12, cardY + 28, 13, 0.95f, 0.35f, 0.30f);
+                emitText(v, idx, cursor, "[SPACE] CLEAR PLOT", cardX + 12, cardY + 50, 11, 0.90f, 0.90f, 0.95f);
+            }
+        }
+    }
+
+    // ---- 2D Primitive Emitters ----
+
+    private static void emitRect(float[] v, int[] idx, int[] cursor,
+                                 float x, float y, float w, float h,
+                                 float r, float g, float b) {
+        emitQuad2D(v, idx, cursor, x, y, x + w, y, x, y + h, x + w, y + h, r, g, b);
+    }
+
+    private static void emitBorder(float[] v, int[] idx, int[] cursor,
+                                   float x, float y, float w, float h, int th,
+                                   float r, float g, float b) {
+        emitRect(v, idx, cursor, x, y, w, th, r, g, b); // top
+        emitRect(v, idx, cursor, x, y + h - th, w, th, r, g, b); // bottom
+        emitRect(v, idx, cursor, x, y + th, th, h - 2 * th, r, g, b); // left
+        emitRect(v, idx, cursor, x + w - th, y + th, th, h - 2 * th, r, g, b); // right
+    }
+
+    private static void emitDiamond(float[] v, int[] idx, int[] cursor,
+                                    float cx, float cy, float rad,
+                                    float r, float g, float b) {
+        emitQuad2D(v, idx, cursor,
+                cx, cy - rad,
+                cx + rad, cy,
+                cx - rad, cy,
+                cx, cy + rad,
+                r, g, b);
+    }
+
+    private static void emitQuad2D(float[] v, int[] idx, int[] cursor,
+                                   float x0, float y0,
+                                   float x1, float y1,
+                                   float x2, float y2,
+                                   float x3, float y3,
+                                   float r, float g, float b) {
+        int base = cursor[0] / FarmMeshBuilder.VERTEX_FLOATS;
+        int vc = cursor[0];
+        putV(v, vc, x0, y0, r, g, b);
+        putV(v, vc + 9, x1, y1, r, g, b);
+        putV(v, vc + 18, x2, y2, r, g, b);
+        putV(v, vc + 27, x3, y3, r, g, b);
+
+        int ic = cursor[1];
+        idx[ic] = base;
+        idx[ic + 1] = base + 1;
+        idx[ic + 2] = base + 2;
+        idx[ic + 3] = base + 2;
+        idx[ic + 4] = base + 1;
+        idx[ic + 5] = base + 3;
+
+        cursor[0] += 36;
+        cursor[1] += 6;
+    }
+
+    private static void putV(float[] v, int o, float x, float y, float r, float g, float b) {
+        v[o] = x;
+        v[o + 1] = y;
+        v[o + 2] = 0.0f;
+        v[o + 3] = r;
+        v[o + 4] = g;
+        v[o + 5] = b;
+        v[o + 6] = 0.0f;
+        v[o + 7] = 0.0f;
+        v[o + 8] = 1.0f;
+    }
+
+    // ---- Vector Segment Font Renderer ----
+
+    public static int textWidth(String text, int size) {
+        if (text == null || text.isEmpty()) return 0;
+        int charW = size * 5 / 8;
+        int spacing = Math.max(2, size / 4);
+        return text.length() * (charW + spacing) - spacing;
+    }
+
+    private static void emitCenteredText(float[] v, int[] idx, int[] cursor, String text,
+                                         int boxX, int boxY, int boxW, int boxH, int size,
+                                         float r, float g, float b) {
+        int tw = textWidth(text, size);
+        int tx = boxX + (boxW - tw) / 2;
+        int ty = boxY + (boxH - size) / 2;
+        emitText(v, idx, cursor, text, tx, ty, size, r, g, b);
+    }
+
+    private static void emitText(float[] v, int[] idx, int[] cursor, String text,
+                                 int x, int y, int size, float r, float g, float b) {
+        if (text == null || text.isEmpty()) return;
+        int cx = x;
+        int charW = size * 5 / 8;
+        int spacing = Math.max(2, size / 4);
+
+        for (int i = 0; i < text.length(); i++) {
+            char c = Character.toUpperCase(text.charAt(i));
+            emitChar(v, idx, cursor, c, cx, y, charW, size, r, g, b);
+            cx += charW + spacing;
+        }
+    }
+
+    private static void emitChar(float[] v, int[] idx, int[] cursor, char c,
+                                 int x, int y, int w, int h, float r, float g, float b) {
+        if (c == ' ') return;
+        int th = Math.max(2, h / 7);
+        int halfH = h / 2;
+
+        int mask = 0;
+        switch (c) {
+            case '0' -> mask = 0x3F;
+            case '1' -> mask = 0x06;
+            case '2' -> mask = 0x5B;
+            case '3' -> mask = 0x4F;
+            case '4' -> mask = 0x66;
+            case '5' -> mask = 0x6D;
+            case '6' -> mask = 0x7D;
+            case '7' -> mask = 0x07;
+            case '8' -> mask = 0x7F;
+            case '9' -> mask = 0x6F;
+            case 'A' -> mask = 0x77;
+            case 'B' -> mask = 0x7C;
+            case 'C' -> mask = 0x39;
+            case 'D' -> mask = 0x5E;
+            case 'E' -> mask = 0x79;
+            case 'F' -> mask = 0x71;
+            case 'G' -> mask = 0x3D;
+            case 'H' -> mask = 0x76;
+            case 'I' -> {
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y, th, h, r, g, b);
+                return;
+            }
+            case 'J' -> mask = 0x1E;
+            case 'K' -> {
+                emitRect(v, idx, cursor, x, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x + th, y + halfH - th, w - th, th, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y + halfH, th, halfH, r, g, b);
+                return;
+            }
+            case 'L' -> mask = 0x38;
+            case 'M' -> {
+                emitRect(v, idx, cursor, x, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x, y, w, th, r, g, b);
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y, th, halfH, r, g, b);
+                return;
+            }
+            case 'N' -> {
+                emitRect(v, idx, cursor, x, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x, y, w, th, r, g, b);
+                return;
+            }
+            case 'O' -> mask = 0x3F;
+            case 'P' -> mask = 0x73;
+            case 'Q' -> {
+                mask = 0x3F;
+                emitRect(v, idx, cursor, x + w - th - 2, y + h - th - 2, th + 3, th + 3, r, g, b);
+            }
+            case 'R' -> {
+                emitRect(v, idx, cursor, x, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x, y, w, th, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x, y + halfH - th / 2, w, th, r, g, b);
+                emitRect(v, idx, cursor, x + w / 2, y + halfH, th, halfH, r, g, b);
+                return;
+            }
+            case 'S' -> mask = 0x6D;
+            case 'T' -> {
+                emitRect(v, idx, cursor, x, y, w, th, r, g, b);
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y, th, h, r, g, b);
+                return;
+            }
+            case 'U' -> mask = 0x3E;
+            case 'V' -> {
+                emitRect(v, idx, cursor, x, y, th, h - th, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y, th, h - th, r, g, b);
+                emitRect(v, idx, cursor, x + th, y + h - th, w - 2 * th, th, r, g, b);
+                return;
+            }
+            case 'W' -> {
+                emitRect(v, idx, cursor, x, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y + halfH, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x, y + h - th, w, th, r, g, b);
+                return;
+            }
+            case 'X' -> {
+                emitRect(v, idx, cursor, x, y, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x + th, y + halfH - th / 2, w - 2 * th, th, r, g, b);
+                emitRect(v, idx, cursor, x, y + halfH, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x + w - th, y + halfH, th, halfH, r, g, b);
+                return;
+            }
+            case 'Y' -> mask = 0x6E;
+            case 'Z' -> mask = 0x5B;
+            case '$' -> {
+                mask = 0x6D;
+                emitRect(v, idx, cursor, x + w / 2 - 1, y - 2, 2, h + 4, r, g, b);
+            }
+            case ':' -> {
+                emitRect(v, idx, cursor, x + w / 2 - 1, y + h / 4, 3, 3, r, g, b);
+                emitRect(v, idx, cursor, x + w / 2 - 1, y + h * 3 / 4, 3, 3, r, g, b);
+                return;
+            }
+            case '-' -> mask = 0x40;
+            case '+' -> {
+                mask = 0x40;
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y + 2, th, h - 4, r, g, b);
+            }
+            case '[' -> {
+                int armW = Math.max(2, w / 2);
+                emitRect(v, idx, cursor, x + 2, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x + 2, y, armW, th, r, g, b);
+                emitRect(v, idx, cursor, x + 2, y + h - th, armW, th, r, g, b);
+                return;
+            }
+            case ']' -> {
+                int armW = Math.max(2, w / 2);
+                emitRect(v, idx, cursor, x + w - th - 2, y, th, h, r, g, b);
+                emitRect(v, idx, cursor, x + w - armW - 2, y, armW, th, r, g, b);
+                emitRect(v, idx, cursor, x + w - armW - 2, y + h - th, armW, th, r, g, b);
+                return;
+            }
+            case '/' -> {
+                emitRect(v, idx, cursor, x + w - th, y, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x, y + halfH, th, halfH, r, g, b);
+                emitRect(v, idx, cursor, x, y + halfH - th / 2, w, th, r, g, b);
+                return;
+            }
+            case '|' -> {
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y, th, h, r, g, b);
+                return;
+            }
+            case '!' -> {
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y, th, h - 4, r, g, b);
+                emitRect(v, idx, cursor, x + w / 2 - th / 2, y + h - 2, th, 2, r, g, b);
+                return;
+            }
+            case ',' -> {
+                emitRect(v, idx, cursor, x + w / 2 - 1, y + h - 4, 2, 4, r, g, b);
+                return;
+            }
+            case '.' -> {
+                emitRect(v, idx, cursor, x + w / 2 - 1, y + h - 3, 3, 3, r, g, b);
+                return;
+            }
+            default -> {
+                return;
+            }
+        }
+
+        if ((mask & 0x01) != 0) emitRect(v, idx, cursor, x, y, w, th, r, g, b);
+        if ((mask & 0x02) != 0) emitRect(v, idx, cursor, x + w - th, y, th, halfH, r, g, b);
+        if ((mask & 0x04) != 0) emitRect(v, idx, cursor, x + w - th, y + halfH, th, halfH, r, g, b);
+        if ((mask & 0x08) != 0) emitRect(v, idx, cursor, x, y + h - th, w, th, r, g, b);
+        if ((mask & 0x10) != 0) emitRect(v, idx, cursor, x, y + halfH, th, halfH, r, g, b);
+        if ((mask & 0x20) != 0) emitRect(v, idx, cursor, x, y, th, halfH, r, g, b);
+        if ((mask & 0x40) != 0) emitRect(v, idx, cursor, x, y + halfH - th / 2, w, th, r, g, b);
+    }
+}

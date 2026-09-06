@@ -1,0 +1,429 @@
+package org.chrisgruber.cropfall.client.engine;
+
+import static org.lwjgl.glfw.GLFW.GLFW_CLIENT_API;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_1;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_2;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_3;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_4;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_5;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_C;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_DOWN;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_H;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_LEFT;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_MINUS;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_EQUAL;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_R;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_RIGHT;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_SPACE;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_TAB;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_UP;
+import static org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT;
+import static org.lwjgl.glfw.GLFW.GLFW_NO_API;
+import static org.lwjgl.glfw.GLFW.GLFW_PRESS;
+import static org.lwjgl.glfw.GLFW.GLFW_RESIZABLE;
+import static org.lwjgl.glfw.GLFW.GLFW_TRUE;
+import static org.lwjgl.glfw.GLFW.glfwCreateWindow;
+import static org.lwjgl.glfw.GLFW.glfwDestroyWindow;
+import static org.lwjgl.glfw.GLFW.glfwGetCursorPos;
+import static org.lwjgl.glfw.GLFW.glfwGetFramebufferSize;
+import static org.lwjgl.glfw.GLFW.glfwInit;
+import static org.lwjgl.glfw.GLFW.glfwPollEvents;
+import static org.lwjgl.glfw.GLFW.glfwSetCursorPosCallback;
+import static org.lwjgl.glfw.GLFW.glfwSetFramebufferSizeCallback;
+import static org.lwjgl.glfw.GLFW.glfwSetKeyCallback;
+import static org.lwjgl.glfw.GLFW.glfwSetMouseButtonCallback;
+import static org.lwjgl.glfw.GLFW.glfwSetWindowShouldClose;
+import static org.lwjgl.glfw.GLFW.glfwSetWindowTitle;
+import static org.lwjgl.glfw.GLFW.glfwShowWindow;
+import static org.lwjgl.glfw.GLFW.glfwTerminate;
+import static org.lwjgl.glfw.GLFW.glfwWindowHint;
+import static org.lwjgl.glfw.GLFW.glfwWindowShouldClose;
+import static org.lwjgl.system.MemoryUtil.NULL;
+
+import java.nio.DoubleBuffer;
+import java.nio.IntBuffer;
+import java.nio.file.Path;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import org.chrisgruber.cropfall.client.audio.SoundManager;
+import org.chrisgruber.cropfall.client.engine.InputState.Tool;
+import org.chrisgruber.cropfall.client.graphics.Camera;
+import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
+import org.chrisgruber.cropfall.client.graphics.Renderer;
+import org.chrisgruber.cropfall.client.graphics.VulkanRenderer;
+import org.chrisgruber.cropfall.common.save.FarmSave;
+import org.chrisgruber.cropfall.common.sim.CropType;
+import org.chrisgruber.cropfall.common.sim.FarmState;
+import org.chrisgruber.cropfall.common.sim.Plot;
+import org.chrisgruber.cropfall.common.sim.PlotState;
+import org.lwjgl.glfw.GLFWCursorPosCallback;
+import org.lwjgl.glfw.GLFWErrorCallback;
+import org.lwjgl.glfw.GLFWFramebufferSizeCallback;
+import org.lwjgl.glfw.GLFWKeyCallback;
+import org.lwjgl.glfw.GLFWMouseButtonCallback;
+import org.lwjgl.system.MemoryStack;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Engine loop: GLFW input + fixed-step sim (20 Hz) + Vulkan render each frame.
+ * Controls: 1-5 tools, C cycle crop, click select+apply, Tab cycle, Space act,
+ * H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
+ */
+public final class FarmGame {
+    private static final Logger log = LoggerFactory.getLogger(FarmGame.class);
+    private static final double SIM_HZ = 20.0;
+
+    private final FarmState farm;
+    private final Path saveSlot;
+    private final int maxFrames;
+    private final String screenshotPath;
+    private final Camera camera = new Camera();
+    private final InputState input = new InputState();
+    private final SoundManager sound = new SoundManager();
+    private final org.chrisgruber.cropfall.client.graphics.EffectManager effects =
+            new org.chrisgruber.cropfall.client.graphics.EffectManager();
+    private Renderer renderer;
+    private long window;
+    private ScheduledExecutorService autosave;
+
+    public FarmGame(FarmState farm, Path saveSlot, int maxFrames, String screenshotPath) {
+        this.farm = farm;
+        this.saveSlot = saveSlot;
+        this.maxFrames = maxFrames;
+        this.screenshotPath = screenshotPath;
+    }
+
+    public void run() {
+        GLFWErrorCallback errorCb = GLFWErrorCallback.createPrint(System.err).set();
+        if (!glfwInit()) throw new IllegalStateException("glfwInit failed");
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+        window = glfwCreateWindow(1280, 720, "Cropfall", NULL, NULL);
+        if (window == NULL) {
+            glfwTerminate();
+            throw new IllegalStateException("glfwCreateWindow failed");
+        }
+        input.selX = farm.width / 2;
+        input.selZ = farm.depth / 2;
+        input.hasSelection = true;
+
+        GLFWKeyCallback keyCb = glfwSetKeyCallback(window, this::onKey);
+        GLFWMouseButtonCallback mouseCb = glfwSetMouseButtonCallback(window, this::onMouse);
+        GLFWCursorPosCallback cursorCb = glfwSetCursorPosCallback(window, this::onCursorMove);
+        GLFWFramebufferSizeCallback fbCb = glfwSetFramebufferSizeCallback(window,
+                (win, w, h) -> {
+                    if (renderer != null) renderer.resize(w, h);
+                });
+        glfwShowWindow(window);
+
+        sound.init();
+        renderer = new VulkanRenderer();
+        try {
+            renderer.init(window);
+            if (screenshotPath != null) renderer.requestScreenshot(screenshotPath);
+        } catch (Exception e) {
+            log.error("Vulkan init failed; cannot render", e);
+            cleanup(errorCb, keyCb, mouseCb, cursorCb, fbCb);
+            throw new IllegalStateException(e);
+        }
+
+        autosave = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "autosave");
+            t.setDaemon(true);
+            return t;
+        });
+        autosave.scheduleAtFixedRate(this::autosaveNow, 30, 30, TimeUnit.SECONDS);
+
+        long lastSimNanos = System.nanoTime();
+        double acc = 0;
+        double step = 1.0 / SIM_HZ;
+        long frames = 0;
+        long fpsWindowStart = System.nanoTime();
+        int fpsCount = 0;
+        updateTitle();
+        try {
+            while (!glfwWindowShouldClose(window) && (maxFrames <= 0 || frames < maxFrames)) {
+                glfwPollEvents();
+                long now = System.nanoTime();
+                acc += (now - lastSimNanos) / 1e9;
+                lastSimNanos = now;
+                int steps = 0;
+                boolean simChanged = false;
+                long simVersionBefore = farm.version;
+                while (acc >= step && steps < 5) {
+                    farm.tick(System.currentTimeMillis());
+                    acc -= step;
+                    steps++;
+                }
+                if (farm.version != simVersionBefore) {
+                    simChanged = true;
+                }
+                long nowMs = System.currentTimeMillis();
+                int fbW;
+                int fbH;
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    IntBuffer w = stack.mallocInt(1);
+                    IntBuffer h = stack.mallocInt(1);
+                    glfwGetFramebufferSize(window, w, h);
+                    fbW = w.get(0);
+                    fbH = h.get(0);
+                }
+                renderer.render(farm, camera, input, effects, fbW, fbH,
+                        input.hasSelection ? input.selX : -1,
+                        input.hasSelection ? input.selZ : -1, nowMs);
+                frames++;
+                fpsCount++;
+                if (simChanged) updateTitle();
+                long fpsElapsed = System.nanoTime() - fpsWindowStart;
+                if (fpsElapsed >= 2_000_000_000L) {
+                    double fps = fpsCount * 1e9 / (double) fpsElapsed;
+                    log.info("fps={} frames={} coins={} xp={} level={}",
+                            String.format("%.1f", fps), frames, farm.coins, farm.xp, farm.level);
+                    fpsWindowStart = System.nanoTime();
+                    fpsCount = 0;
+                }
+            }
+        } finally {
+            log.info("SMOKE frames={} (maxFrames={})", frames, maxFrames);
+            autosave.shutdown();
+            try {
+                autosave.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            autosaveNow();
+            cleanup(errorCb, keyCb, mouseCb, cursorCb, fbCb);
+        }
+    }
+
+    private void cleanup(GLFWErrorCallback errorCb, GLFWKeyCallback keyCb,
+                         GLFWMouseButtonCallback mouseCb, GLFWCursorPosCallback cursorCb,
+                         GLFWFramebufferSizeCallback fbCb) {
+        if (renderer != null) {
+            try {
+                renderer.cleanup();
+            } catch (Throwable t) {
+                log.warn("renderer cleanup failed", t);
+            }
+            renderer = null;
+        }
+        sound.cleanup();
+        if (keyCb != null) keyCb.free();
+        if (mouseCb != null) mouseCb.free();
+        if (cursorCb != null) cursorCb.free();
+        if (fbCb != null) fbCb.free();
+        if (window != NULL) {
+            glfwDestroyWindow(window);
+            window = NULL;
+        }
+        glfwTerminate();
+        errorCb.free();
+    }
+
+    // ---- input ----
+
+    private double lastCursorX = -1;
+    private double lastCursorY = -1;
+    private boolean dragging = false;
+
+    private void onCursorMove(long win, double x, double y) {
+        if (dragging && lastCursorX >= 0) {
+            camera.orbit((float) (x - lastCursorX) * 0.3f, (float) (lastCursorY - y) * 0.3f);
+        }
+        lastCursorX = x;
+        lastCursorY = y;
+    }
+
+    private void onMouse(long win, int button, int action, int mods) {
+        if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+            dragging = true;
+            pickAtCursor(true);
+        } else if (button == GLFW_MOUSE_BUTTON_LEFT) {
+            dragging = false;
+        }
+    }
+
+    private void pickAtCursor(boolean applyTool) {
+        int fbW;
+        int fbH;
+        double mx;
+        double my;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer w = stack.mallocInt(1);
+            IntBuffer h = stack.mallocInt(1);
+            glfwGetFramebufferSize(window, w, h);
+            fbW = w.get(0);
+            fbH = h.get(0);
+            DoubleBuffer x = stack.mallocDouble(1);
+            DoubleBuffer y = stack.mallocDouble(1);
+            glfwGetCursorPos(window, x, y);
+            mx = x.get(0);
+            my = y.get(0);
+        }
+
+        // Check if click hit bottom hotbar slots
+        int slot = org.chrisgruber.cropfall.client.ui.HudBuilder.getClickedSlot(mx, my, fbW, fbH);
+        if (slot != -1) {
+            switch (slot) {
+                case 0 -> input.tool = Tool.PLOW;
+                case 1 -> {
+                    input.tool = Tool.PLANT;
+                    input.crop = CropType.WHEAT;
+                }
+                case 2 -> {
+                    input.tool = Tool.PLANT;
+                    input.crop = CropType.CARROT;
+                }
+                case 3 -> {
+                    input.tool = Tool.PLANT;
+                    input.crop = CropType.PUMPKIN;
+                }
+                case 4 -> input.tool = Tool.HARVEST;
+            }
+            sound.play(660);
+            updateTitle();
+            return;
+        }
+
+        float[] ray = camera.pickRay(mx, my, fbW, fbH);
+        float[] ground = Camera.intersectGround(ray);
+        if (ground == null) return;
+        int[] plot = FarmMeshBuilder.worldToPlot(farm, ground[0], ground[1]);
+        if (plot == null) return;
+        input.selX = plot[0];
+        input.selZ = plot[1];
+        input.hasSelection = true;
+        if (applyTool) applyTool(plot[0], plot[1]);
+        updateTitle();
+    }
+
+    private void onKey(long win, int key, int scancode, int action, int mods) {
+        if (action != GLFW_PRESS) return;
+        long now = System.currentTimeMillis();
+        switch (key) {
+            case GLFW_KEY_ESCAPE -> glfwSetWindowShouldClose(window, true);
+            case GLFW_KEY_1 -> input.tool = Tool.PLOW;
+            case GLFW_KEY_2 -> {
+                input.tool = Tool.PLANT;
+                input.crop = CropType.WHEAT;
+            }
+            case GLFW_KEY_3 -> {
+                input.tool = Tool.PLANT;
+                input.crop = CropType.CARROT;
+            }
+            case GLFW_KEY_4 -> {
+                input.tool = Tool.PLANT;
+                input.crop = CropType.PUMPKIN;
+            }
+            case GLFW_KEY_5 -> input.tool = Tool.HARVEST;
+            case GLFW_KEY_C -> input.cycleCrop(1);
+            case GLFW_KEY_TAB -> cycleSelection(1);
+            case GLFW_KEY_SPACE -> {
+                if (input.hasSelection) applyTool(input.selX, input.selZ);
+            }
+            case GLFW_KEY_H -> harvestAll(now);
+            case GLFW_KEY_LEFT -> camera.orbit(-6, 0);
+            case GLFW_KEY_RIGHT -> camera.orbit(6, 0);
+            case GLFW_KEY_UP -> camera.orbit(0, 4);
+            case GLFW_KEY_DOWN -> camera.orbit(0, -4);
+            case GLFW_KEY_EQUAL -> camera.zoom(0.9f);
+            case GLFW_KEY_MINUS -> camera.zoom(1.1f);
+            case GLFW_KEY_R -> camera.reset();
+            default -> {
+                return;
+            }
+        }
+        updateTitle();
+    }
+
+    private void cycleSelection(int dir) {
+        if (!input.hasSelection) {
+            input.selX = 0;
+            input.selZ = 0;
+            input.hasSelection = true;
+            return;
+        }
+        int i = input.selZ * farm.width + input.selX;
+        i = (i + dir + farm.width * farm.depth) % (farm.width * farm.depth);
+        input.selX = i % farm.width;
+        input.selZ = i / farm.width;
+    }
+
+    /** Applies the current tool; ACT mode does the smart thing per plot state. */
+    void applyTool(int x, int z) {
+        long now = System.currentTimeMillis();
+        Plot p = farm.plot(x, z);
+        boolean acted = false;
+        switch (input.tool) {
+            case PLOW -> acted = farm.plow(x, z);
+            case PLANT -> acted = farm.plant(x, z, input.crop, now);
+            case WATER -> acted = farm.water(x, z, now);
+            case HARVEST -> acted = farm.harvest(x, z, now) > 0 || p.state == PlotState.WITHERED;
+            case ACT -> {
+                switch (p.state) {
+                    case GRASS -> acted = farm.plow(x, z);
+                    case PLOWED -> acted = farm.plant(x, z, input.crop, now);
+                    case GROWING -> acted = farm.water(x, z, now);
+                    case READY, WITHERED -> acted = farm.harvest(x, z, now) > 0 || p.state == PlotState.PLOWED;
+                }
+            }
+        }
+        if (acted) {
+            float cx = FarmMeshBuilder.centerX(farm, x);
+            float cz = FarmMeshBuilder.centerZ(farm, z);
+            if (p.state == PlotState.PLOWED) {
+                effects.spawnPlow(cx, cz, now);
+            } else if (p.watered) {
+                effects.spawnWater(cx, cz, now);
+            } else {
+                effects.spawnHarvest(cx, cz, 25, 10, now);
+            }
+
+            sound.play(switch (p.state) {
+                case READY, PLOWED -> 880;
+                case GROWING -> 520;
+                default -> 660;
+            });
+            updateTitle();
+        }
+    }
+
+    private void harvestAll(long now) {
+        long total = 0;
+        for (int[] rc : farm.readyPlots()) {
+            float cx = FarmMeshBuilder.centerX(farm, rc[0]);
+            float cz = FarmMeshBuilder.centerZ(farm, rc[1]);
+            long earned = farm.harvest(rc[0], rc[1], now);
+            if (earned > 0) {
+                total += earned;
+                effects.spawnHarvest(cx, cz, earned, 10, now);
+            }
+        }
+        if (total > 0) {
+            sound.play(990);
+            log.info("harvest-all: +{} coins", total);
+        }
+        updateTitle();
+    }
+
+    private void updateTitle() {
+        // Window title displays strictly the game name; in-engine HUD communicates all game state.
+        if (window != NULL) {
+            glfwSetWindowTitle(window, "Cropfall");
+        }
+    }
+
+    private void autosaveNow() {
+        if (saveSlot == null) return;
+        try {
+            java.nio.file.Files.createDirectories(saveSlot.getParent());
+            FarmSave.save(farm, saveSlot, System.currentTimeMillis());
+            log.info("autosaved: coins={} xp={} level={}", farm.coins, farm.xp, farm.level);
+        } catch (Exception e) {
+            log.error("autosave failed", e);
+        }
+    }
+}

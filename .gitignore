@@ -1,0 +1,14 @@
+target/
+*.class
+*.log
+logs/
+.idea/
+*.iml
+.vscode/
+.DS_Store
+# saves during dev
+*.save.json
+*.save.json.tmp
+*.save.json.bak
+dist/
+
