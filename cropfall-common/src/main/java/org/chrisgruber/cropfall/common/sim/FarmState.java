@@ -17,6 +17,8 @@ public final class FarmState {
     public long coins;
     public long xp;
     public int level = 1;
+    /** Harvest produce lives here until sold. Not serialized yet (save v2 is a later wave). */
+    public final Inventory inventory = new Inventory();
     /** Bumped on every visual change; renderer rebuilds mesh when this differs. Not serialized. */
     public transient long version = 0;
 
@@ -80,19 +82,22 @@ public final class FarmState {
         return true;
     }
 
-    /** Returns coins earned (0 if nothing to harvest). */
+    /**
+     * Harvest a READY plot into the inventory, or clear a WITHERED one.
+     * Returns units harvested: 1 for a ready crop, 0 otherwise (including withered clears).
+     * NOTE: harvest no longer converts yield directly to coins; sell produce via {@link #sell}.
+     */
     public long harvest(int x, int z, long nowMillis) {
         Plot p = plot(x, z);
         if (p.state == PlotState.READY && p.crop != null) {
-            long yield = p.crop.yieldCoins;
-            coins = saturatingAdd(coins, yield);
+            inventory.add(p.crop, 1);
             xp = saturatingAdd(xp, p.crop.xpReward);
             updateLevel();
             p.state = PlotState.PLOWED;
             p.crop = null;
             p.watered = false;
             version++;
-            return yield;
+            return 1;
         }
         if (p.state == PlotState.WITHERED) {
             // Clearing a withered plot returns it to plowed, no yield.
@@ -102,6 +107,22 @@ public final class FarmState {
             version++;
         }
         return 0;
+    }
+
+    /**
+     * Sell {@code units} of a crop at {@code pricePerUnit} coins each (price passed in for now;
+     * market pricing is a later wave). Fails cleanly: returns 0 and changes nothing when the
+     * player owns fewer units, or on non-positive units / negative price. Coins use the same
+     * saturating-add guard as elsewhere. Returns coins earned.
+     */
+    public long sell(CropType crop, long units, long pricePerUnit) {
+        if (units <= 0 || pricePerUnit < 0) return 0;
+        if (!inventory.remove(crop, units)) return 0;
+        // Guard against overflow before the saturating add.
+        long gross = pricePerUnit > Long.MAX_VALUE / units ? Long.MAX_VALUE : units * pricePerUnit;
+        coins = saturatingAdd(coins, gross);
+        version++;
+        return gross;
     }
 
     /** Advance growth/wither transitions. Safe to call at 20 Hz. */

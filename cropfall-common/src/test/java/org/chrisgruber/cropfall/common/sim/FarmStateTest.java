@@ -15,10 +15,59 @@ class FarmStateTest {
         assertEquals(PlotState.GROWING, farm.plot(1, 1).state);
         farm.tick(60_000);
         assertEquals(PlotState.READY, farm.plot(1, 1).state);
-        long earned = farm.harvest(1, 1, 60_000);
-        assertEquals(25, earned);
-        assertEquals(115, farm.coins);
+        long units = farm.harvest(1, 1, 60_000);
+        assertEquals(1, units); // harvest returns units harvested, not coins
+        assertEquals(90, farm.coins); // no direct coin conversion anymore
+        assertEquals(1, farm.inventory.count(CropType.WHEAT));
         assertEquals(PlotState.PLOWED, farm.plot(1, 1).state);
+    }
+
+    @Test
+    void harvestStillGrantsXpButNotCoins() {
+        FarmState farm = new FarmState(2, 2, 100);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // coins 90 after seed cost
+        farm.tick(60_000);
+        assertEquals(1, farm.harvest(0, 0, 60_000));
+        assertEquals(90, farm.coins); // harvest no longer converts yield to coins
+        assertEquals(10, farm.xp); // xpReward behavior preserved
+        assertEquals(1, farm.level);
+    }
+
+    @Test
+    void sellConvertsProduceToCoins() {
+        FarmState farm = new FarmState(2, 2, 50);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // coins 40
+        farm.tick(60_000);
+        assertEquals(1, farm.harvest(0, 0, 60_000));
+        assertEquals(40, farm.coins);
+
+        long earned = farm.sell(CropType.WHEAT, 1, 25);
+        assertEquals(25, earned);
+        assertEquals(65, farm.coins); // price * units added
+        assertEquals(0, farm.inventory.count(CropType.WHEAT));
+    }
+
+    @Test
+    void sellMoreThanOwnedFailsCleanly() {
+        FarmState farm = new FarmState(2, 2, 100);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        farm.tick(60_000);
+        farm.harvest(0, 0, 60_000); // 1 wheat in inventory
+
+        assertEquals(0, farm.sell(CropType.WHEAT, 2, 25)); // not enough stock
+        assertEquals(90, farm.coins); // unchanged (plant cost only)
+        assertEquals(1, farm.inventory.count(CropType.WHEAT)); // nothing removed
+
+        assertEquals(0, farm.sell(CropType.CARROT, 1, 60)); // own none at all
+        assertEquals(90, farm.coins);
+        assertEquals(0, farm.sell(CropType.WHEAT, 0, 25)); // zero units is a no-op
+        assertEquals(0, farm.sell(CropType.WHEAT, -1, 25)); // negative rejected
+        assertEquals(90, farm.coins);
+
+        assertEquals(25, farm.sell(CropType.WHEAT, 1, 25)); // exact stock still sellable after failures
     }
 
     @Test
