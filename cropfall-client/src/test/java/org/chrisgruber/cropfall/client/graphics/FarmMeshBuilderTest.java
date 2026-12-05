@@ -3,6 +3,7 @@ package org.chrisgruber.cropfall.client.graphics;
 import static org.junit.jupiter.api.Assertions.*;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
+import org.chrisgruber.cropfall.common.sim.Plot;
 import org.chrisgruber.cropfall.common.sim.PlotState;
 import org.junit.jupiter.api.Test;
 
@@ -89,6 +90,98 @@ class FarmMeshBuilderTest {
 
         assertTrue(wetColor[0] < dryColor[0]);
         assertTrue(wetColor[1] < dryColor[1]);
+    }
+
+    @Test
+    void soilDarkensContinuouslyWithMoisture() {
+        FarmState farm = new FarmState(2, 2, 500);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+
+        // Fixed nowMillis keeps the growth-stage base tint constant: only moisture varies.
+        float[] prev = null;
+        for (float m : new float[]{0f, 25f, 50f, 75f, FarmState.MOISTURE_MAX}) {
+            p.moisture = m;
+            float[] c = FarmMeshBuilder.groundColor(p, 0L, false);
+            if (prev != null) {
+                for (int i = 0; i < 3; i++) {
+                    assertTrue(c[i] < prev[i],
+                            "soil must darken strictly as moisture rises (m=" + m + ", channel " + i + ")");
+                }
+            }
+            prev = c;
+        }
+
+        // Saturated endpoint reproduces the legacy binary wet-sheen look exactly:
+        // shade = 1 - MOISTURE_WET_DARKEN applied to the dry (jittered) tone.
+        p.moisture = 0f;
+        float[] dry = FarmMeshBuilder.groundColor(p, 0L, false);
+        p.moisture = FarmState.MOISTURE_MAX;
+        float[] wet = FarmMeshBuilder.groundColor(p, 0L, false);
+        for (int i = 0; i < 3; i++) {
+            assertEquals(dry[i] * (1f - FarmMeshBuilder.MOISTURE_WET_DARKEN), wet[i], 1e-6f);
+        }
+    }
+
+    @Test
+    void moistureTintOnlyAppliesToTilledAndGrowingSoil() {
+        FarmState farm = new FarmState(2, 2, 500);
+
+        // GRASS with forced residual moisture renders unchanged: the tint gate excludes grass.
+        Plot grass = farm.plot(1, 1);
+        float[] grassDry = FarmMeshBuilder.groundColor(grass, 0L, false);
+        grass.moisture = FarmState.MOISTURE_MAX;
+        assertArrayEquals(grassDry, FarmMeshBuilder.groundColor(grass, 0L, false));
+
+        // A READY plot freezes its moisture at ripening (decay only runs while GROWING); that
+        // residual must NOT read as wet soil — ripe crops on dark "wet" ground would mislead.
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+        assertTrue(farm.water(0, 0, 0));
+        farm.tick(p.readyAtMillis); // READY transition happens before this tick's decay
+        assertEquals(PlotState.READY, p.state);
+        assertTrue(p.moisture > 0f, "test needs residual moisture on the ripe plot");
+        float[] readyResidual = FarmMeshBuilder.groundColor(p, p.readyAtMillis, false);
+        p.moisture = 0f;
+        assertArrayEquals(readyResidual, FarmMeshBuilder.groundColor(p, p.readyAtMillis, false));
+
+        // WITHERED plots freeze the same residual at ripening: dead crops get no wet tint
+        // either (the gate is PLOWED||GROWING only). Restore the frozen value first — it was
+        // zeroed above for the READY comparison.
+        p.moisture = FarmState.MOISTURE_MAX;
+        farm.tick(p.witherAtMillis);
+        assertEquals(PlotState.WITHERED, p.state);
+        assertTrue(p.moisture > 0f, "test needs residual moisture on the withered plot");
+        float[] witheredResidual = FarmMeshBuilder.groundColor(p, p.witherAtMillis, false);
+        p.moisture = 0f;
+        assertArrayEquals(witheredResidual, FarmMeshBuilder.groundColor(p, p.witherAtMillis, false));
+    }
+
+    @Test
+    void mixedMoistureFieldBuildsDeterministicallyWithoutGeometryChanges() {
+        FarmState farm = new FarmState(4, 4, 500);
+        for (int x = 0; x < 4; x++) {
+            assertTrue(farm.plow(x, 0));
+        }
+        // Vary moisture across tilled plots: dry, partial, saturated.
+        farm.plot(1, 0).moisture = 37.5f;
+        farm.plot(2, 0).moisture = FarmState.MOISTURE_MAX;
+
+        var a = FarmMeshBuilder.build(farm, -1, -1, 5_000L);
+        var b = FarmMeshBuilder.build(farm, -1, -1, 5_000L);
+        assertArrayEquals(a.vertices(), b.vertices());
+        assertArrayEquals(a.indices(), b.indices());
+
+        // Moisture changes color only: quad count must be identical to an all-dry field
+        // with the same tilled layout.
+        FarmState dryFarm = new FarmState(4, 4, 500);
+        for (int x = 0; x < 4; x++) {
+            assertTrue(dryFarm.plow(x, 0));
+        }
+        var dryMesh = FarmMeshBuilder.build(dryFarm, -1, -1, 5_000L);
+        assertEquals(a.vertices().length, dryMesh.vertices().length);
     }
 
     @Test

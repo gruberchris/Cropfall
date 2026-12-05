@@ -1,7 +1,10 @@
 package org.chrisgruber.cropfall.common.sim;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.nio.file.Path;
+import org.chrisgruber.cropfall.common.save.FarmSave;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** Headless unit tests for the moisture mechanic: decay curve, growth scaling, top-ups, guards. */
 class MoistureTest {
@@ -137,5 +140,69 @@ class MoistureTest {
         // Past ready+grace it withers exactly per the existing rules.
         farm2.applyOfflineProgress(nominalReady + 1_000L, nominalWither);
         assertEquals(PlotState.WITHERED, q.state);
+    }
+
+    @Test
+    void harvestResetsSoilMoistureToExactlyZero() {
+        FarmState farm = new FarmState(2, 2, 100);
+        assertTrue(farm.plow(0, 0));
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+        assertTrue(farm.water(0, 0, 0));
+
+        // Ripen on schedule: the READY transition happens before this tick's decay, so the
+        // finished crop still carries residual moisture into the harvest.
+        farm.tick(p.readyAtMillis);
+        assertEquals(PlotState.READY, p.state);
+        assertTrue(p.moisture > 0f, "test needs a wet crop at harvest time");
+
+        assertEquals(1, farm.harvest(0, 0, p.readyAtMillis));
+        assertEquals(PlotState.PLOWED, p.state);
+        assertEquals(0f, p.moisture, 0f); // residual moisture must not survive onto tilled soil
+        assertFalse(p.watered, "legacy mirror clears with the reset");
+    }
+
+    @Test
+    void clearingWitheredPlotAlsoResetsSoilMoisture() {
+        FarmState farm = new FarmState(2, 2, 100);
+        assertTrue(farm.plow(0, 0));
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+        assertTrue(farm.water(0, 0, 0));
+
+        // Ripen wet, then let the full grace window lapse into WITHERED. Moisture freezes at
+        // ripening (decay only runs while GROWING), so the withered plot keeps residual moisture.
+        farm.tick(p.readyAtMillis);
+        assertEquals(PlotState.READY, p.state);
+        farm.tick(p.witherAtMillis);
+        assertEquals(PlotState.WITHERED, p.state);
+        assertTrue(p.moisture > 0f, "test needs residual moisture on the withered plot");
+
+        assertEquals(0, farm.harvest(0, 0, p.witherAtMillis)); // clearing yields nothing
+        assertEquals(PlotState.PLOWED, p.state);
+        assertEquals(0f, p.moisture, 0f);
+        assertFalse(p.watered);
+    }
+
+    @Test
+    void recentlyHarvestedFarmReloadsDryAfterV2RoundTrip(@TempDir Path dir) throws Exception {
+        // Regression guard for the deferred review follow-up: harvest used to leave residual
+        // moisture on the returned-to-PLOWED plot, so a save v2 round-trip reloaded it "wet".
+        Path slot = dir.resolve("farm.save.json");
+        FarmState farm = new FarmState(2, 2, 100);
+        assertTrue(farm.plow(0, 0));
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+        assertTrue(farm.water(0, 0, 0));
+        farm.tick(p.readyAtMillis); // READY with residual moisture
+        assertEquals(1, farm.harvest(0, 0, p.readyAtMillis));
+
+        long savedAt = p.readyAtMillis;
+        FarmSave.save(farm, slot, savedAt);
+        FarmState loaded = FarmSave.loadWithBackup(slot, savedAt); // load at the save instant: no offline progress
+        Plot q = loaded.plot(0, 0);
+        assertEquals(PlotState.PLOWED, q.state);
+        assertEquals(0f, q.moisture, 0f); // harvested soil reloads dry, not "wet"
+        assertFalse(q.watered);
     }
 }

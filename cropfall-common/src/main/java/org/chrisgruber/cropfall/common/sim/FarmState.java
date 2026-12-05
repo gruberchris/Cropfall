@@ -115,6 +115,9 @@ public final class FarmState {
      * Harvest a READY plot into the inventory, or clear a WITHERED one.
      * Returns units harvested: 1 for a ready crop, 0 otherwise (including withered clears).
      * NOTE: harvest no longer converts yield directly to coins; sell produce via {@link #sell}.
+     * Both outcomes return the plot to PLOWED and reset soil moisture to exactly 0 (with the
+     * legacy mirror cleared alongside): residual moisture from the finished crop must not
+     * survive onto freshly tilled soil, or a save v2 round-trip would reload it "wet".
      */
     public long harvest(int x, int z, long nowMillis) {
         Plot p = plot(x, z);
@@ -124,6 +127,7 @@ public final class FarmState {
             updateLevel();
             p.state = PlotState.PLOWED;
             p.crop = null;
+            p.moisture = 0f; // returned-to-tilled soil starts dry (save v2 persists moisture exactly)
             p.watered = false;
             version++;
             return 1;
@@ -132,6 +136,7 @@ public final class FarmState {
             // Clearing a withered plot returns it to plowed, no yield.
             p.state = PlotState.PLOWED;
             p.crop = null;
+            p.moisture = 0f; // same reset as the READY branch: cleared soil reloads dry
             p.watered = false;
             version++;
         }

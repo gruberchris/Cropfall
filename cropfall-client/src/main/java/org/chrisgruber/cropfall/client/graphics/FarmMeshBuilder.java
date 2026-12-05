@@ -264,6 +264,30 @@ public final class FarmMeshBuilder {
         return 0.5f + 0.5f * (float) Math.sin(nowMillis * (Math.PI / 800.0));
     }
 
+    /**
+     * How much darker fully saturated soil renders versus bone dry, as a fraction of the base
+     * tint (0.35 = saturated soil is 65% brightness of dry). Chosen so the saturated endpoint
+     * matches the legacy binary wet-sheen look exactly; intermediate moisture levels lerp
+     * linearly between the two tones.
+     */
+    static final float MOISTURE_WET_DARKEN = 0.35f;
+
+    /**
+     * Soil darkens CONTINUOUSLY with moisture on tilled/growing plots instead of flipping on
+     * the legacy watered mirror: shade lerps from 1.0 (dry) to {@code 1 - MOISTURE_WET_DARKEN}
+     * (saturated), so a player can tell nearly-dry soil apart from saturated at a glance.
+     * Gated to PLOWED/GROWING because moisture only has gameplay meaning while a crop grows:
+     * READY/WITHERED plots may carry frozen residual moisture that should not read as "wet",
+     * and PLOWED soil is always dry today (the gate just keeps the rule structural).
+     */
+    static float moistureShade(Plot p) {
+        if ((p.state != PlotState.PLOWED && p.state != PlotState.GROWING) || p.moisture <= 0f) {
+            return 1f;
+        }
+        float wet = Math.min(1f, Math.max(0f, p.moisture / FarmState.MOISTURE_MAX));
+        return 1f - MOISTURE_WET_DARKEN * wet;
+    }
+
     static float[] groundColor(Plot p, long nowMillis, boolean selected) {
         float[] rgb;
         switch (p.state) {
@@ -284,11 +308,13 @@ public final class FarmMeshBuilder {
         rgb[1] *= jitter;
         rgb[2] *= jitter;
 
-        // Darken watered soil for clear visual confirmation of hydration
-        if (p.watered && (p.state == PlotState.PLOWED || p.state == PlotState.GROWING)) {
-            rgb[0] *= 0.65f;
-            rgb[1] *= 0.65f;
-            rgb[2] *= 0.65f;
+        // Wet soil darkens continuously with moisture (see moistureShade): dry -> base tone,
+        // saturated -> MOISTURE_WET_DARKEN darker. Reads from p.moisture, not the legacy mirror.
+        float shade = moistureShade(p);
+        if (shade < 1f) {
+            rgb[0] *= shade;
+            rgb[1] *= shade;
+            rgb[2] *= shade;
         }
 
         if (selected) {
@@ -303,7 +329,7 @@ public final class FarmMeshBuilder {
 
     /** Emits 3 thin dark ridge stripes across a tilled plot so soil reads as furrows. */
     private static void emitFurrows(float[] v, int[] idx, int[] cursor, float cx, float cz, float[] soil) {
-        // Darker than the (possibly watered/jittered) soil color; subtle and within plot bounds
+        // Darker than the (possibly moisture-tinted/jittered) soil color; subtle and within plot bounds
         float fr = soil[0] * 0.62f;
         float fg = soil[1] * 0.62f;
         float fb = soil[2] * 0.62f;

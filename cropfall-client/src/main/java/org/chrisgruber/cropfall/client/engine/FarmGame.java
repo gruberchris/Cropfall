@@ -414,7 +414,10 @@ public final class FarmGame {
             float cz = FarmMeshBuilder.centerZ(farm, z);
             if (p.state == PlotState.PLOWED) {
                 effects.spawnPlow(cx, cz, now);
-            } else if (p.watered) {
+            } else if (p.moisture > 0f) {
+                // Reads moisture directly (Plot javadoc rule: the watered flag is a legacy
+                // mirror). Equivalent to the old p.watered check today — FarmState maintains
+                // the mirror as exactly moisture > 0 — but no longer depends on it.
                 effects.spawnWater(cx, cz, now);
             } else {
                 effects.spawnHarvest(cx, cz, 25, 10, now);

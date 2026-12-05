@@ -6,6 +6,7 @@ import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.chrisgruber.cropfall.common.sim.Plot;
+import org.chrisgruber.cropfall.common.sim.PlotState;
 
 /**
  * Procedural in-engine 2D HUD builder.
@@ -13,7 +14,7 @@ import org.chrisgruber.cropfall.common.sim.Plot;
  * - Top status bar: Coins, Level & XP progress, Active Tool mode, and Day/Night Clock
  * - Bottom-left: Active Seed & Crop selector card
  * - Bottom-center: 5-slot interactive hotbar + Quick Controls legend strip
- * - Bottom-right: Selected Plot inspector card (status, crop, water, timer, action prompt)
+ * - Bottom-right: Selected Plot inspector card (status, crop, soil moisture + needs-water cue, timer, action prompt)
  */
 public final class HudBuilder {
     public static final int SLOT_W = 84;
@@ -24,7 +25,38 @@ public final class HudBuilder {
 
     private static final int MAX_HUD_QUADS = 1200;
 
+    /**
+     * Soil moisture (0..{@link FarmState#MOISTURE_MAX}) below which a GROWING plot's inspector
+     * shows an explicit NEEDS WATER cue. Anchor: at 25/100 the sim's growth scale is already
+     * down to ~0.44x nominal ({@code GROWTH_SCALE_DRY + (WET-DRY) * 0.25}), i.e. crops take
+     * more than twice as long — low enough that watering visibly matters, high enough that the
+     * cue fires well before bone dry. Strictly-below comparison: exactly 25 does not trigger.
+     */
+    public static final float NEEDS_WATER_MOISTURE = 25f;
+
+    /** Inspector moisture-tint endpoints: dry soil reads warm orange-red, saturated cool blue. */
+    private static final float[] MOIST_TINT_DRY = {0.98f, 0.45f, 0.15f};
+    private static final float[] MOIST_TINT_WET = {0.30f, 0.75f, 1.00f};
+
+    /** Bright alarm tone for the NEEDS WATER cue (distinct from the dry-end tint by context). */
+    private static final float[] NEEDS_WATER_RGB = {1.00f, 0.42f, 0.18f};
+
     private HudBuilder() {}
+
+    /**
+     * True when a GROWING plot's soil is below {@link #NEEDS_WATER_MOISTURE} and the player
+     * should be prompted to water it. Non-GROWING plots never need water (residual moisture on
+     * READY/WITHERED soil has no gameplay meaning), so they are excluded here — callers get a
+     * single safe predicate instead of re-deriving state + threshold checks.
+     */
+    static boolean needsWater(Plot p) {
+        return p.state == PlotState.GROWING && p.moisture < NEEDS_WATER_MOISTURE;
+    }
+
+    /** Moisture as a 0..1 fraction of {@link FarmState#MOISTURE_MAX}, defensively clamped. */
+    static float moistureFraction(Plot p) {
+        return Math.min(1f, Math.max(0f, p.moisture / FarmState.MOISTURE_MAX));
+    }
 
     public static int hotbarStartX(int screenW) {
         return Math.max(10, (screenW - HOTBAR_TOTAL_W) / 2);
@@ -334,12 +366,29 @@ public final class HudBuilder {
             }
             case GROWING -> {
                 String cropName = plot.crop != null ? plot.crop.displayName.toUpperCase() : "CROP";
-                String water = plot.watered ? "[W]" : "[DRY]";
-                float wr = plot.watered ? 0.35f : 1.0f;
-                float wg = plot.watered ? 0.80f : 0.75f;
-                float wb = plot.watered ? 1.0f : 0.25f;
 
-                emitText(v, idx, cursor, cropName + " " + water, cardX + 12, cardY + 28, 13, wr, wg, wb);
+                // Moisture readout replaces the old binary [W]/[DRY] label: exact percentage in a
+                // level tint (dry warm orange-red -> saturated cool blue), plus a thin bar under
+                // the text row for at-a-glance fill level. Crop name stays gold like the seed card.
+                float frac = moistureFraction(plot);
+                float mr = MOIST_TINT_DRY[0] + (MOIST_TINT_WET[0] - MOIST_TINT_DRY[0]) * frac;
+                float mg = MOIST_TINT_DRY[1] + (MOIST_TINT_WET[1] - MOIST_TINT_DRY[1]) * frac;
+                float mb = MOIST_TINT_DRY[2] + (MOIST_TINT_WET[2] - MOIST_TINT_DRY[2]) * frac;
+
+                emitText(v, idx, cursor, cropName, cardX + 12, cardY + 28, 13, 1.0f, 0.88f, 0.25f);
+                String moist = "MOIST " + Math.round(frac * 100) + "%";
+                emitText(v, idx, cursor, moist, cardX + 12 + textWidth(cropName, 13) + 8,
+                        cardY + 28, 13, mr, mg, mb);
+
+                // Moisture bar: dark trough across the card's inner width, tinted fill by level.
+                // Zero moisture emits only the trough (an empty bar reads as bone dry).
+                int barX = cardX + 12;
+                int barW = cardW - 24;
+                emitRect(v, idx, cursor, barX, cardY + 43, barW, 4, 0.14f, 0.16f, 0.20f);
+                if (frac > 0f) {
+                    emitRect(v, idx, cursor, barX, cardY + 43, barW * frac, 4, mr, mg, mb);
+                }
+
                 long remSec = Math.max(0, (plot.readyAtMillis - nowMillis + 999) / 1000);
                 String timeText;
                 if (remSec > 86400) {
@@ -349,8 +398,17 @@ public final class HudBuilder {
                 } else {
                     timeText = remSec + "S TO READY";
                 }
-                emitText(v, idx, cursor, timeText, cardX + 12, cardY + 50, 11,
-                        0.85f, 0.90f, 0.95f);
+                if (needsWater(plot)) {
+                    // Explicit cue while growth is already slowed to <=~0.44x; timer stays visible.
+                    emitText(v, idx, cursor, "NEEDS WATER", cardX + 12, cardY + 50, 11,
+                            NEEDS_WATER_RGB[0], NEEDS_WATER_RGB[1], NEEDS_WATER_RGB[2]);
+                    emitText(v, idx, cursor, timeText,
+                            cardX + 12 + textWidth("NEEDS WATER", 11) + 8, cardY + 50, 11,
+                            0.85f, 0.90f, 0.95f);
+                } else {
+                    emitText(v, idx, cursor, timeText, cardX + 12, cardY + 50, 11,
+                            0.85f, 0.90f, 0.95f);
+                }
             }
             case READY -> {
                 long yield = plot.crop != null ? plot.crop.yieldCoins : 0;
@@ -558,6 +616,18 @@ public final class HudBuilder {
             }
             case 'Y' -> mask = 0x6E;
             case 'Z' -> mask = 0x5B;
+            case '%' -> {
+                // Two corner blocks plus stepped diagonal dots (axis-aligned approximation
+                // of the slash, matching this font's rect-only style).
+                int bw = Math.max(2, w / 2);
+                int bh = Math.max(2, h / 4);
+                emitRect(v, idx, cursor, x, y, bw, bh, r, g, b); // top-left block
+                emitRect(v, idx, cursor, x + w - bw, y + h - bh, bw, bh, r, g, b); // bottom-right block
+                int d = th; // diagonal dot size ~ stroke thickness
+                for (int i = 1; i <= 3; i++) {
+                    emitRect(v, idx, cursor, x + w * i / 4f - d / 2f, y + h * (4 - i) / 4f - d / 2f, d, d, r, g, b);
+                }
+            }
             case '$' -> {
                 mask = 0x6D;
                 emitRect(v, idx, cursor, x + w / 2 - 1, y - 2, 2, h + 4, r, g, b);
