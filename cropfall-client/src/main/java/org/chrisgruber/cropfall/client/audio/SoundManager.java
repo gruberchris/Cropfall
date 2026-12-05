@@ -7,6 +7,7 @@ import org.lwjgl.openal.AL;
 import org.lwjgl.openal.AL10;
 import org.lwjgl.openal.ALC;
 import org.lwjgl.openal.ALC10;
+import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,7 +55,12 @@ public final class SoundManager {
             for (SoundId id : SoundId.values()) {
                 ShortBuffer samples = SoundSynth.synthesize(id);
                 int buffer = AL10.alGenBuffers();
-                AL10.alBufferData(buffer, AL10.AL_FORMAT_MONO16, samples, SoundSynth.RATE);
+                ShortBuffer direct = toDirect(samples);
+                try {
+                    AL10.alBufferData(buffer, AL10.AL_FORMAT_MONO16, direct, SoundSynth.RATE);
+                } finally {
+                    MemoryUtil.memFree(direct);
+                }
                 buffers.put(id, buffer);
             }
             for (int i = 0; i < sources.length; i++) {
@@ -68,6 +74,25 @@ public final class SoundManager {
             log.warn("audio init failed; running silent", t);
             closeQuietly();
         }
+    }
+
+    /**
+     * Copy synthesized samples into a DIRECT ShortBuffer suitable for {@link AL10#alBufferData}.
+     * <p>
+     * LWJGL native calls dereference the buffer's memory address; a heap-backed ShortBuffer
+     * (what {@link SoundSynth} returns) resolves to an invalid pointer, and OpenAL then crashes
+     * the JVM in memmove. The copy lives in native memory and must stay alive for the duration
+     * of the upload: the caller owns the result and MUST free it with {@link MemoryUtil#memFree}.
+     */
+    static ShortBuffer toDirect(ShortBuffer samples) {
+        ShortBuffer direct = MemoryUtil.memAllocShort(samples.remaining());
+        try {
+            direct.put(samples).flip(); // position=0, limit=n so remaining() is the sample count
+        } catch (RuntimeException e) {
+            MemoryUtil.memFree(direct);
+            throw e;
+        }
+        return direct;
     }
 
     /** Master volume hook (0..1). Applied to newly played sources; safe while silent. */

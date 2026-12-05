@@ -15,7 +15,12 @@ final class SoundSynth {
     private SoundSynth() {
     }
 
-    /** Synthesize one sound by id. Each call returns a fresh buffer. */
+    /**
+     * Synthesize one sound by id. Each call returns a fresh buffer. The result is HEAP-backed
+     * (synthesis stays pure Java, no LWJGL): never pass it directly to an LWJGL native call such
+     * as {@code AL10.alBufferData} — heap buffers resolve to invalid native pointers and crash
+     * OpenAL. Copy to direct memory first (see {@link SoundManager#toDirect}).
+     */
     static ShortBuffer synthesize(SoundManager.SoundId id) {
         return switch (id) {
             case PLOW -> plow();
@@ -184,7 +189,7 @@ final class SoundSynth {
         return RATE * millis / 1000;
     }
 
-    /** Normalize to PEAK and convert to a mono-16 ShortBuffer. */
+    /** Normalize to PEAK and convert to a mono-16 ShortBuffer (heap-backed; see synthesize()). */
     private static ShortBuffer toSamples(double[] s, int n) {
         double max = 0;
         for (double v : s) max = Math.max(max, Math.abs(v));
