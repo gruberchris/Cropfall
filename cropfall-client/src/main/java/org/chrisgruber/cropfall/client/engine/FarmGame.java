@@ -69,13 +69,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Engine loop: GLFW input + fixed-step sim (20 Hz) + Vulkan render each frame.
+ * Engine loop: GLFW input + fixed-step sim (20 Hz) + damped orbit camera + Vulkan render each frame.
  * Controls: 1-5 tools, C cycle crop, click select+apply, Tab cycle, Space act,
  * H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
  */
 public final class FarmGame {
     private static final Logger log = LoggerFactory.getLogger(FarmGame.class);
     private static final double SIM_HZ = 20.0;
+    /** Max camera smoothing step per frame; avoids huge glides after stalls/tab-out. */
+    private static final float MAX_FRAME_DT = 0.1f;
 
     private final FarmState farm;
     private final Path saveSlot;
@@ -149,6 +151,9 @@ public final class FarmGame {
             while (!glfwWindowShouldClose(window) && (maxFrames <= 0 || frames < maxFrames)) {
                 glfwPollEvents();
                 long now = System.nanoTime();
+                // Per-frame delta for camera smoothing, clamped so stalls/tab-out don't cause a huge step.
+                float frameDt = Math.min(MAX_FRAME_DT, (float) ((now - lastSimNanos) / 1e9));
+                camera.update(frameDt);
                 acc += (now - lastSimNanos) / 1e9;
                 lastSimNanos = now;
                 int steps = 0;

@@ -5,25 +5,63 @@ import org.joml.Vector3f;
 
 /** Orbit camera around the farm center. Pure math, no Vulkan calls (unit-testable). */
 public final class Camera {
+    /** Exponential smoothing rate for orbit/zoom; higher is snappier. ~12 is responsive but smooth. */
+    private static final float SMOOTHING = 12f;
+    /** Snap to the target once within this epsilon so the glide settles exactly (no sub-pixel drift). */
+    private static final float SNAP_EPSILON = 1e-3f;
+
+    // Current (rendered) state, exponentially smoothed toward the targets by update(dt).
     private float yawDeg = 35f;
     private float pitchDeg = 52f;
     private float distance = 26f;
+    // Target state, mutated directly by input; current eases toward it each frame.
+    private float targetYawDeg = 35f;
+    private float targetPitchDeg = 52f;
+    private float targetDistance = 26f;
     private final Vector3f target = new Vector3f(0, 0, 0);
 
     public void orbit(float dyawDeg, float dpitchDeg) {
-        yawDeg += dyawDeg;
-        pitchDeg = Math.max(15f, Math.min(85f, pitchDeg + dpitchDeg));
+        targetYawDeg += dyawDeg;
+        targetPitchDeg = Math.max(15f, Math.min(85f, targetPitchDeg + dpitchDeg));
     }
 
     public void zoom(float factor) {
-        distance = Math.max(8f, Math.min(60f, distance * factor));
+        targetDistance = Math.max(8f, Math.min(60f, targetDistance * factor));
+    }
+
+    /** Eases the current state toward the targets; call once per frame with a clamped dt. */
+    public void update(float dt) {
+        if (!(dt > 0f)) return; // ignore zero/negative/NaN steps
+        float k = 1f - (float) Math.exp(-dt * SMOOTHING);
+        yawDeg += (targetYawDeg - yawDeg) * k;
+        pitchDeg += (targetPitchDeg - pitchDeg) * k;
+        distance += (targetDistance - distance) * k;
+        if (Math.abs(targetYawDeg - yawDeg) < SNAP_EPSILON) yawDeg = targetYawDeg;
+        if (Math.abs(targetPitchDeg - pitchDeg) < SNAP_EPSILON) pitchDeg = targetPitchDeg;
+        if (Math.abs(targetDistance - distance) < SNAP_EPSILON) distance = targetDistance;
     }
 
     public void reset() {
         yawDeg = 35f;
         pitchDeg = 52f;
         distance = 26f;
+        targetYawDeg = 35f;
+        targetPitchDeg = 52f;
+        targetDistance = 26f;
         target.set(0, 0, 0);
+    }
+
+    // Current-state accessors (package-private for tests).
+    float yawDeg() {
+        return yawDeg;
+    }
+
+    float pitchDeg() {
+        return pitchDeg;
+    }
+
+    float distance() {
+        return distance;
     }
 
     public Vector3f eye() {

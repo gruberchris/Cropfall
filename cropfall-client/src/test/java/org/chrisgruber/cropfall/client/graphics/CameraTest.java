@@ -39,4 +39,75 @@ class CameraTest {
         float[] up = {0, 1, 0, 0, 1, 0};
         assertNull(Camera.intersectGround(up));
     }
+
+    @Test
+    void orbitEasesTowardTargetAndConverges() {
+        Camera cam = new Camera();
+        float yawBefore = cam.yawDeg();
+        cam.orbit(30, 0);
+        // Input only moves the target; the rendered state must not jump.
+        assertEquals(yawBefore, cam.yawDeg(), 1e-6f);
+        // One small step: partway there, never past it.
+        cam.update(1f / 60f);
+        assertTrue(cam.yawDeg() > yawBefore, "must move toward target");
+        assertTrue(cam.yawDeg() < yawBefore + 30f, "must not overshoot or snap instantly");
+        // Successive updates converge monotonically (no jitter/overshoot) and settle on the target.
+        float prev = cam.yawDeg();
+        for (int i = 0; i < 240; i++) { // 4 s at 60 Hz
+            cam.update(1f / 60f);
+            assertTrue(cam.yawDeg() >= prev, "must not move backwards or jitter");
+            prev = cam.yawDeg();
+        }
+        assertEquals(yawBefore + 30f, cam.yawDeg(), 1e-3f);
+    }
+
+    @Test
+    void zoomEasesTowardTargetAndRespectsLimits() {
+        Camera cam = new Camera();
+        float distBefore = cam.distance();
+        cam.zoom(0.0001f); // target distance clamped to the 8..60 range
+        assertEquals(distBefore, cam.distance(), 1e-6f);
+        for (int i = 0; i < 240; i++) cam.update(1f / 60f);
+        assertEquals(8f, cam.distance(), 1e-3f); // converged to the clamped target
+
+        cam.zoom(1.1f);
+        float midGlide = cam.distance();
+        for (int i = 0; i < 5; i++) cam.update(1f / 60f);
+        assertTrue(cam.distance() > midGlide && cam.distance() <= 60f, "eases up toward clamped target");
+    }
+
+    @Test
+    void pitchClampAppliesToTargetAndCurrentFollows() {
+        Camera cam = new Camera();
+        cam.orbit(0, 1000); // target pitch clamps to 85
+        for (int i = 0; i < 240; i++) cam.update(1f / 60f);
+        assertEquals(85f, cam.pitchDeg(), 1e-3f);
+    }
+
+    @Test
+    void resetSnapsImmediatelyWithNoGlide() {
+        Camera cam = new Camera();
+        cam.orbit(40, -20);
+        cam.zoom(0.5f);
+        cam.update(1f / 60f); // mid-glide: current differs from defaults
+        assertNotEquals(35f, cam.yawDeg(), 1e-3f);
+        cam.reset();
+        assertEquals(35f, cam.yawDeg(), 1e-6f);
+        assertEquals(52f, cam.pitchDeg(), 1e-6f);
+        assertEquals(26f, cam.distance(), 1e-6f);
+        // Stays snapped: no residual glide after reset.
+        cam.update(1f / 60f);
+        assertEquals(35f, cam.yawDeg(), 1e-6f);
+        assertEquals(52f, cam.pitchDeg(), 1e-6f);
+        assertEquals(26f, cam.distance(), 1e-6f);
+    }
+
+    @Test
+    void updateIgnoresNonPositiveDt() {
+        Camera cam = new Camera();
+        cam.orbit(30, 0);
+        cam.update(0f);
+        cam.update(-1f);
+        assertEquals(cam.yawDeg(), 35f, 1e-6f); // untouched until a positive dt arrives
+    }
 }
