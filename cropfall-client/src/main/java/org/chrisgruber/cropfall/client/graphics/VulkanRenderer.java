@@ -81,6 +81,7 @@ import static org.lwjgl.vulkan.VK10.VK_POLYGON_MODE_FILL;
 import static org.lwjgl.vulkan.VK10.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 import static org.lwjgl.vulkan.VK10.VK_QUEUE_GRAPHICS_BIT;
 import static org.lwjgl.vulkan.VK10.VK_SAMPLE_COUNT_1_BIT;
+import static org.lwjgl.vulkan.VK10.VK_SHADER_STAGE_FRAGMENT_BIT;
 import static org.lwjgl.vulkan.VK10.VK_SHADER_STAGE_VERTEX_BIT;
 import static org.lwjgl.vulkan.VK10.VK_SHARING_MODE_CONCURRENT;
 import static org.lwjgl.vulkan.VK10.VK_SHARING_MODE_EXCLUSIVE;
@@ -126,6 +127,7 @@ import static org.lwjgl.vulkan.VK10.vkCmdBeginRenderPass;
 import static org.lwjgl.vulkan.VK10.vkCmdBindIndexBuffer;
 import static org.lwjgl.vulkan.VK10.vkCmdClearColorImage;
 import static org.lwjgl.vulkan.VK10.vkCmdCopyImageToBuffer;
+import static org.lwjgl.vulkan.VK10.vkCmdDraw;
 import static org.lwjgl.vulkan.VK10.vkCmdFillBuffer;
 import static org.lwjgl.vulkan.VK10.vkCmdPipelineBarrier;
 import static org.lwjgl.vulkan.VK10.vkCmdBindPipeline;
@@ -195,6 +197,7 @@ import java.util.List;
 import java.util.Set;
 import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.stb.STBImageWrite;
 import org.lwjgl.system.MemoryStack;
@@ -266,9 +269,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Full Vulkan renderer: instance, device, swapchain, render pass, single
- * push-constant pipeline, fixed-size host-visible mesh buffers, 2-frames-in-flight sync.
- * No validation layers wired (use external VK_LOADER_LAYERS_ENABLE); zero Vulkan errors is the gate.
+ * Full Vulkan renderer: instance, device, swapchain, render pass, three pipelines sharing
+ * one mesh upload (sky background + 3D scene + 2D HUD), fixed-size host-visible mesh
+ * buffers, 2-frames-in-flight sync. No validation layers wired (use external
+ * VK_LOADER_LAYERS_ENABLE); zero Vulkan errors is the gate.
  */
 public final class VulkanRenderer implements Renderer {
     private static final Logger log = LoggerFactory.getLogger(VulkanRenderer.class);
@@ -276,6 +280,11 @@ public final class VulkanRenderer implements Renderer {
     private static final String PORTABILITY_SUBSET_EXT = "VK_KHR_portability_subset";
     private static final String SWAPCHAIN_EXT = "VK_KHR_swapchain";
     private static final int MAX_FRAMES_IN_FLIGHT = 2;
+    /** Scene/HUD push block: mat4 mvp + sunDir + sunColor + ambient + windTime = 128 B.
+     *  Vulkan guarantees maxPushConstantSize >= 128; createPipeline() verifies the device value. */
+    private static final int SCENE_PUSH_BYTES = 128;
+    /** Sky pass push block: invViewProj + sunDir + horizonColor + zenithColor = 112 B. */
+    private static final int SKY_PUSH_BYTES = 112;
     private static final long UINT64_MAX = ~0L;
     private static final int MAX_PLOTS = 64 * 64;
     private static final int VERTEX_FLOATS = FarmMeshBuilder.VERTEX_FLOATS;
@@ -308,6 +317,13 @@ public final class VulkanRenderer implements Renderer {
     private long pipelineLayout = NULL;
     private long graphicsPipeline = NULL;
     private long hudPipeline = NULL;
+    private long skyPipelineLayout = NULL;
+    private long skyPipeline = NULL;
+    /** Monotonic anchor for the wind-sway clock (seconds since start, fed via push constants). */
+    private long renderStartNanos;
+    /** Smoothed yaw of the sky dome (tracks sun/moon azimuth); NaN until first frame. */
+    private float skyDomeYaw = Float.NaN;
+    private long skyDomeYawNanos;
 
     private long vertexBuffer = NULL;
     private long vertexMemory = NULL;
@@ -347,6 +363,7 @@ public final class VulkanRenderer implements Renderer {
     public void init(long windowHandle) throws Exception {
         this.window = windowHandle;
         windowForExtent = windowHandle;
+        renderStartNanos = System.nanoTime();
         createInstance();
         createSurface();
         pickPhysicalDevice();
@@ -848,6 +865,17 @@ public final class VulkanRenderer implements Renderer {
     }
 
     private void createPipeline() {
+        // Push-constant overflow guard: our scene block is exactly 128 B (Vulkan's guaranteed
+        // minimum), but verify against the actual device limit before building pipelines.
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            VkPhysicalDeviceProperties props = VkPhysicalDeviceProperties.calloc(stack);
+            vkGetPhysicalDeviceProperties(physicalDevice, props);
+            int maxPush = props.limits().maxPushConstantsSize();
+            if (maxPush < SCENE_PUSH_BYTES) {
+                throw new IllegalStateException("device maxPushConstantSize=" + maxPush
+                        + " < required " + SCENE_PUSH_BYTES);
+            }
+        }
         ByteBuffer vertSpv = null;
         ByteBuffer fragSpv = null;
         try {
@@ -923,7 +951,7 @@ public final class VulkanRenderer implements Renderer {
                 VkPushConstantRange.Buffer pushRange = VkPushConstantRange.calloc(1, stack)
                         .stageFlags(VK_SHADER_STAGE_VERTEX_BIT)
                         .offset(0)
-                        .size(112);
+                        .size(SCENE_PUSH_BYTES);
                 VkPipelineLayoutCreateInfo layoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
                         .pPushConstantRanges(pushRange);
@@ -956,6 +984,118 @@ public final class VulkanRenderer implements Renderer {
                 check(vkCreateGraphicsPipelines(device, NULL, pipelineInfo, null, pPipeline),
                         "vkCreateGraphicsPipelines (hud)");
                 hudPipeline = pPipeline.get(0);
+                vkDestroyShaderModule(device, vertModule, null);
+                vkDestroyShaderModule(device, fragModule, null);
+            }
+        } finally {
+            if (vertSpv != null) MemoryUtil.memFree(vertSpv);
+            if (fragSpv != null) MemoryUtil.memFree(fragSpv);
+        }
+        createSkyPipeline();
+    }
+
+    /**
+     * Sky background pipeline: fullscreen triangle from gl_VertexIndex (no vertex input),
+     * depth test/write off, own pipeline layout whose push range covers VERTEX|FRAGMENT so
+     * both sky stages read the same 112-byte block. Drawn first each frame; the scene and
+     * HUD overdraw it.
+     */
+    private void createSkyPipeline() {
+        ByteBuffer vertSpv = null;
+        ByteBuffer fragSpv = null;
+        try {
+            vertSpv = ShaderLoader.compileSkyVertex();
+            fragSpv = ShaderLoader.compileSkyFragment();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                long vertModule = createShaderModule(vertSpv, stack);
+                long fragModule = createShaderModule(fragSpv, stack);
+                VkPipelineShaderStageCreateInfo.Buffer stages = VkPipelineShaderStageCreateInfo.calloc(2, stack);
+                stages.get(0)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+                        .stage(VK_SHADER_STAGE_VERTEX_BIT)
+                        .module(vertModule)
+                        .pName(stack.UTF8("main"));
+                stages.get(1)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+                        .stage(VK_SHADER_STAGE_FRAGMENT_BIT)
+                        .module(fragModule)
+                        .pName(stack.UTF8("main"));
+
+                // No vertex input: positions come from gl_VertexIndex in the shader.
+                VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+
+                VkPipelineInputAssemblyStateCreateInfo inputAssembly = VkPipelineInputAssemblyStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO)
+                        .topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+                        .primitiveRestartEnable(false);
+                VkPipelineViewportStateCreateInfo viewportState = VkPipelineViewportStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO)
+                        .viewportCount(1)
+                        .scissorCount(1);
+                VkPipelineRasterizationStateCreateInfo rasterizer = VkPipelineRasterizationStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO)
+                        .depthClampEnable(false)
+                        .rasterizerDiscardEnable(false)
+                        .polygonMode(VK_POLYGON_MODE_FILL)
+                        .cullMode(VK_CULL_MODE_NONE)
+                        .frontFace(VK_FRONT_FACE_COUNTER_CLOCKWISE)
+                        .depthBiasEnable(false)
+                        .lineWidth(1.0f);
+                VkPipelineMultisampleStateCreateInfo multisample = VkPipelineMultisampleStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO)
+                        .rasterizationSamples(VK_SAMPLE_COUNT_1_BIT);
+                VkPipelineDepthStencilStateCreateInfo depthStencil = VkPipelineDepthStencilStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO)
+                        .depthTestEnable(false)
+                        .depthWriteEnable(false)
+                        .depthCompareOp(VK_COMPARE_OP_LESS_OR_EQUAL)
+                        .depthBoundsTestEnable(false)
+                        .stencilTestEnable(false);
+                VkPipelineColorBlendAttachmentState.Buffer blendAttachment =
+                        VkPipelineColorBlendAttachmentState.calloc(1, stack)
+                                .blendEnable(false)
+                                .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+                                        | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
+                VkPipelineColorBlendStateCreateInfo colorBlend = VkPipelineColorBlendStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO)
+                        .logicOpEnable(false)
+                        .pAttachments(blendAttachment);
+                VkPipelineDynamicStateCreateInfo dynamicState = VkPipelineDynamicStateCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO)
+                        .pDynamicStates(stack.ints(VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR));
+                // Both sky stages declare the same push block; one range covers both.
+                VkPushConstantRange.Buffer pushRange = VkPushConstantRange.calloc(1, stack)
+                        .stageFlags(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
+                        .offset(0)
+                        .size(SKY_PUSH_BYTES);
+                VkPipelineLayoutCreateInfo layoutInfo = VkPipelineLayoutCreateInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+                        .pPushConstantRanges(pushRange);
+                LongBuffer pLayout = stack.mallocLong(1);
+                check(vkCreatePipelineLayout(device, layoutInfo, null, pLayout), "vkCreatePipelineLayout (sky)");
+                skyPipelineLayout = pLayout.get(0);
+
+                VkGraphicsPipelineCreateInfo.Buffer pipelineInfo = VkGraphicsPipelineCreateInfo.calloc(1, stack)
+                        .sType(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO)
+                        .pStages(stages)
+                        .pVertexInputState(vertexInput)
+                        .pInputAssemblyState(inputAssembly)
+                        .pViewportState(viewportState)
+                        .pRasterizationState(rasterizer)
+                        .pMultisampleState(multisample)
+                        .pDepthStencilState(depthStencil)
+                        .pColorBlendState(colorBlend)
+                        .pDynamicState(dynamicState)
+                        .layout(skyPipelineLayout)
+                        .renderPass(renderPass)
+                        .subpass(0)
+                        .basePipelineHandle(NULL)
+                        .basePipelineIndex(-1);
+                LongBuffer pPipeline = stack.mallocLong(1);
+                check(vkCreateGraphicsPipelines(device, NULL, pipelineInfo, null, pPipeline),
+                        "vkCreateGraphicsPipelines (sky)");
+                skyPipeline = pPipeline.get(0);
                 vkDestroyShaderModule(device, vertModule, null);
                 vkDestroyShaderModule(device, fragModule, null);
             }
@@ -1113,12 +1253,78 @@ public final class VulkanRenderer implements Renderer {
             float[] m = new float[16];
             mvp.get(m);
             DayLighting lighting = calculateDayLighting(nowMillis);
-            ByteBuffer pushBytes = stack.malloc(112);
+
+            // Wind-sway clock: monotonic seconds since renderer init (nowMillis is wall-clock
+            // and can jump; sway must never pop backwards).
+            float windSeconds = (float) ((System.nanoTime() - renderStartNanos) * 1e-9);
+            ByteBuffer pushBytes = stack.malloc(SCENE_PUSH_BYTES);
             var fb = pushBytes.asFloatBuffer();
             fb.put(m);
             fb.put(lighting.sunX).put(lighting.sunY).put(lighting.sunZ).put(lighting.timeOfDay);
             fb.put(lighting.sunR).put(lighting.sunG).put(lighting.sunB).put(lighting.sunIntensity);
             fb.put(lighting.ambR).put(lighting.ambG).put(lighting.ambB).put(1.0f);
+            fb.put(windSeconds).put(1.0f).put(0.0f).put(0.0f); // .x time, .y sway scale (scene)
+
+            // Sky pass uniforms. The raw sun direction is recomputed from the SAME timeOfDay
+            // that drives calculateDayLighting (lighting math untouched), and horizon/zenith
+            // colors are derived from its sky values so lighting and sky always agree.
+            float t = lighting.timeOfDay();
+            double ang = 2.0 * Math.PI * (t - 0.25);
+            float rx = (float) Math.cos(ang) * 0.75f;
+            float ry = (float) Math.sin(ang);
+            float rz = 0.45f;
+            float rl = (float) Math.sqrt(rx * rx + ry * ry + rz * rz);
+            rx /= rl; ry /= rl; rz /= rl;
+            float sunVis = clamp01((ry + 0.12f) / 0.14f); // sun disc/glow fade around horizon
+            float night = clamp01((0.06f - ry) / 0.22f);  // stars/moon fade in after sunset
+            // Rays are reconstructed from a horizon-locked virtual camera: the orbit camera
+            // always looks down (pitch 15..85 deg) and can never look up, so a dome aligned
+            // with it would never show the horizon, sun disc, moon or stars. Pitch is locked
+            // horizontal; yaw tracks the active celestial body (sun by day, moon by night)
+            // with exponential smoothing, because the sun's azimuth only ever sweeps +/-59 deg
+            // around +Z while the default orbit view looks ~215 deg — a purely world-locked
+            // dome would keep both discs off-screen for the whole session. Eye position still
+            // tracks the real camera. NOTE: JOML names elements m{col}{row}, so view row 2
+            // (the back vector) is (m02, m12, m22), not (m20, m21, m22).
+            Vector3f eye = camera.eye();
+            Matrix4f sceneView = camera.view();
+            float hx = -sceneView.m02(); // forward = -(view row 2); drop y for horizon lock
+            float hz = -sceneView.m22();
+            float hl = (float) Math.sqrt(hx * hx + hz * hz);
+            if (hl < 1e-4f) {
+                hx = 0.0f; hz = -1.0f; hl = 1.0f;
+            }
+            boolean useMoon = night > sunVis; // moon owns the sky once night takes over
+            float targetYaw = (float) Math.atan2(useMoon ? -rx : rx, useMoon ? -rz : rz);
+            long yawNanos = System.nanoTime();
+            if (Float.isNaN(skyDomeYaw)) {
+                skyDomeYaw = targetYaw; // first frame: snap so the disc is framed immediately
+            } else {
+                double dt = Math.max(0.0, (yawNanos - skyDomeYawNanos) * 1e-9);
+                double diff = ((targetYaw - skyDomeYaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+                skyDomeYaw += (float) (diff * (1.0 - Math.exp(-dt * 2.5))); // ~0.4 s settle
+            }
+            skyDomeYawNanos = yawNanos;
+            float dx = (float) Math.sin(skyDomeYaw);
+            float dz = (float) Math.cos(skyDomeYaw);
+            Matrix4f skyView = new Matrix4f().lookAt(eye,
+                    new Vector3f(eye.x + dx, eye.y, eye.z + dz),
+                    new Vector3f(0, 1, 0));
+            Matrix4f invVP = new Matrix4f(camera.projection(aspect).mul(skyView)).invert();
+            float[] iv = new float[16];
+            invVP.get(iv);
+            ByteBuffer skyPush = stack.malloc(SKY_PUSH_BYTES);
+            var sb = skyPush.asFloatBuffer();
+            sb.put(iv);
+            sb.put(rx).put(ry).put(rz).put(sunVis);
+            sb.put(Math.min(1.0f, lighting.skyR() * 1.35f + 0.04f))
+                    .put(Math.min(1.0f, lighting.skyG() * 1.28f + 0.04f))
+                    .put(Math.min(1.0f, lighting.skyB() * 1.18f + 0.05f))
+                    .put(night);
+            sb.put(lighting.skyR() * 0.62f)
+                    .put(lighting.skyG() * 0.72f)
+                    .put(Math.min(1.0f, lighting.skyB() * 1.08f))
+                    .put(0.0f);
 
             renderCalls++;
             boolean doShot = screenshotPath != null && !screenshotDone && renderCalls >= 20;
@@ -1141,7 +1347,7 @@ public final class VulkanRenderer implements Renderer {
 
             VkCommandBuffer cmd = commandBuffers[imageIndex];
             check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
-            recordCommandBuffer(cmd, imageIndex, pushBytes, lighting, doShot, stack);
+            recordCommandBuffer(cmd, imageIndex, pushBytes, skyPush, windSeconds, lighting, doShot, stack);
 
             // NOTE: LWJGL 3.4.3 does NOT auto-set waitSemaphoreCount from pWaitSemaphores
             // (verified by StructAutoCountTest) — set it explicitly AFTER the pointer setter.
@@ -1292,6 +1498,7 @@ public final class VulkanRenderer implements Renderer {
     }
 
     private void recordCommandBuffer(VkCommandBuffer cmd, int imageIndex, ByteBuffer pushBytes,
+                                       ByteBuffer skyPush, float windSeconds,
                                        DayLighting lighting, boolean doShot, MemoryStack stack) {
         VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
@@ -1320,12 +1527,23 @@ public final class VulkanRenderer implements Renderer {
         scissor.get(0).offset(o -> o.x(0).y(0)).extent(e -> e.width(swapchainW).height(swapchainH));
         vkCmdSetScissor(cmd, 0, scissor);
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
-        vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, pushBytes);
         LongBuffer vb = stack.mallocLong(1);
         vb.put(0, vertexBuffer);
         LongBuffer offsets = stack.mallocLong(1);
         offsets.put(0, 0L);
+
+        // Sky background pass: fullscreen triangle, depth test/write off (pipeline state),
+        // drawn first so the scene and HUD overdraw it. The clear color above remains as a
+        // fallback underneath. Vertex buffer binding is a dummy — the sky shader reads no
+        // attributes; it keeps the draw well-defined on drivers that require a bound buffer.
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skyPipeline);
+        vkCmdBindVertexBuffers(cmd, 0, vb, offsets);
+        vkCmdPushConstants(cmd, skyPipelineLayout,
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, skyPush);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
+        vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, pushBytes);
         vkCmdBindVertexBuffers(cmd, 0, vb, offsets);
         vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, indexCount3D, 1, 0, 0, 0);
@@ -1334,12 +1552,13 @@ public final class VulkanRenderer implements Renderer {
             Matrix4f ortho = new Matrix4f().ortho(0, swapchainW, 0, swapchainH, -1f, 1f, true);
             float[] mo = new float[16];
             ortho.get(mo);
-            ByteBuffer pushHud = stack.malloc(112);
+            ByteBuffer pushHud = stack.malloc(SCENE_PUSH_BYTES);
             var fbh = pushHud.asFloatBuffer();
             fbh.put(mo);
             fbh.put(0f).put(0f).put(1f).put(lighting.timeOfDay);
             fbh.put(0f).put(0f).put(0f).put(0f); // unlit by direct sun
             fbh.put(1f).put(1f).put(1f).put(1f); // ambient 1.0 = fully unlit
+            fbh.put(windSeconds).put(0f).put(0f).put(0f); // sway scale 0: HUD must not move
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hudPipeline);
             vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, pushHud);
             vkCmdDrawIndexed(cmd, indexCountHud, 1, indexCount3D, 0, 0);
@@ -1514,9 +1733,13 @@ public final class VulkanRenderer implements Renderer {
             if (indexMemory != NULL) vkFreeMemory(device, indexMemory, null);
             if (graphicsPipeline != NULL) vkDestroyPipeline(device, graphicsPipeline, null);
             if (hudPipeline != NULL) vkDestroyPipeline(device, hudPipeline, null);
+            if (skyPipeline != NULL) vkDestroyPipeline(device, skyPipeline, null);
             graphicsPipeline = NULL;
             hudPipeline = NULL;
+            skyPipeline = NULL;
             if (pipelineLayout != NULL) vkDestroyPipelineLayout(device, pipelineLayout, null);
+            if (skyPipelineLayout != NULL) vkDestroyPipelineLayout(device, skyPipelineLayout, null);
+            skyPipelineLayout = NULL;
             if (renderPass != NULL) vkDestroyRenderPass(device, renderPass, null);
             cleanupSwapchain();
             vkDestroyDevice(device, null);
@@ -1538,6 +1761,10 @@ public final class VulkanRenderer implements Renderer {
     }
 
     // ---- misc ----
+
+    private static float clamp01(float v) {
+        return Math.min(1.0f, Math.max(0.0f, v));
+    }
 
     private void check(int result, String what) {
         if (result == VK_SUCCESS) return;
