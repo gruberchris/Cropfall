@@ -5,7 +5,7 @@ import java.util.EnumMap;
 import java.util.Map;
 
 /**
- * Per-CropType produce counts. Headless (no LWJGL). Not serialized yet (save v2 is a later wave).
+ * Per-CropType produce counts. Headless (no LWJGL). Persisted in save v2 — see {@code SaveData}.
  * Iteration order is deterministic: {@link EnumMap} walks keys in CropType ordinal order,
  * so tests and UI see a stable ordering.
  */

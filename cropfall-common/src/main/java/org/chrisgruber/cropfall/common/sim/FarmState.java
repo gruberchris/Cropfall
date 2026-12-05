@@ -8,7 +8,12 @@ import java.util.List;
  * Fixed-step tick: call {@link #tick(long)} from game loop at ~20 Hz with nowMillis.
  */
 public final class FarmState {
-    public static final int SAVE_VERSION = 1;
+    /**
+     * Save schema version. v1: legacy shape (boolean watered flag, no moisture/inventory).
+     * v2: persists per-plot moisture and the produce inventory; v1 files are migrated on load
+     * (watered -> saturated/dry soil, empty inventory). See {@code SaveData.toFarmState}.
+     */
+    public static final int SAVE_VERSION = 2;
     public static final long WITHER_GRACE_SECONDS = 300;
 
     /** Soil moisture scale: 0 (bone dry) .. MOISTURE_MAX (saturated). */
@@ -30,11 +35,15 @@ public final class FarmState {
     public long coins;
     public long xp;
     public int level = 1;
-    /** Harvest produce lives here until sold. Not serialized yet (save v2 is a later wave). */
+    /** Harvest produce lives here until sold. Persisted in save v2 (see {@code SaveData}). */
     public final Inventory inventory = new Inventory();
     /** Bumped on every visual change; renderer rebuilds mesh when this differs. Not serialized. */
     public transient long version = 0;
-    /** End of the last processed tick interval; drives per-tick moisture decay and growth debt. Not serialized. */
+    /**
+     * End of the last processed tick interval; drives per-tick moisture decay and growth debt.
+     * Not serialized: {@link #applyOfflineProgress} seeds it from savedAtMillis on load so
+     * persisted state is never re-decayed for time before the save point.
+     */
     private long lastTickMillis = Long.MIN_VALUE;
 
     public FarmState(int width, int depth, long startingCoins) {
@@ -169,8 +178,9 @@ public final class FarmState {
      *   <li>Coarse/offline ticks (e.g. a single large {@link #applyOfflineProgress} jump)
      *       under-apply dry slowdown: a crop past its nominal readyAt ripens immediately via
      *       rule 1. That is deliberate — it guarantees a dry crop never withers beyond the
-     *       existing grace rules (READY → WITHER_GRACE_SECONDS → WITHERED), and moisture is
-     *       not persisted in save v1 anyway, so offline soil state starts out approximated.</li>
+     *       existing grace rules (READY → WITHER_GRACE_SECONDS → WITHERED). Persisted moisture
+     *       (save v2) decays only over [savedAt, now] thanks to the baseline seeding in
+     *       {@link #applyOfflineProgress}, so offline soil state starts from the exact saved value.</li>
      *   <li>Deterministic: only float/long arithmetic on passed-in nowMillis; no wall clock.</li>
      * </ul>
      */
@@ -211,13 +221,16 @@ public final class FarmState {
     }
 
     /**
-     * Apply offline progress between lastSavedMillis and nowMillis. Delegates to a single
-     * {@link #tick(long)}: moisture decays for still-growing plots and crops follow the
-     * normal ripen/wither rules (see tick's approximation notes). Moisture is not persisted
-     * in save v1, so loaded soil starts dry (or saturated if the legacy watered flag was set;
-     * see SaveData.toFarmState).
+     * Apply offline progress between lastSavedMillis and nowMillis. Seeds the tick baseline to
+     * {@code max(lastTickMillis, lastSavedMillis)} first, then delegates to a single
+     * {@link #tick(long)}: moisture decays for still-growing plots and crops follow the normal
+     * ripen/wither rules (see tick's approximation notes). The seeding is what makes offline
+     * progress correct once state is persisted (save v2 keeps exact moisture): decay and growth
+     * debt apply only to [lastSaved, now], never re-applying time already reflected in the
+     * loaded values. Live-play {@link #tick(long)} semantics are untouched.
      */
     public void applyOfflineProgress(long lastSavedMillis, long nowMillis) {
+        lastTickMillis = Math.max(lastTickMillis, lastSavedMillis);
         if (nowMillis > lastSavedMillis) {
             tick(nowMillis);
         }

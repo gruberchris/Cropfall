@@ -42,7 +42,10 @@ public final class FarmSave {
         String json = Files.readString(slot, StandardCharsets.UTF_8);
         SaveData data = GSON.fromJson(json, SaveData.class);
         FarmState farm = data.toFarmState();
-        farm.applyOfflineProgress(data.savedAtMillis, nowMillis);
+        // Clamp the offline baseline to nowMillis: a corrupt future-dated savedAtMillis (e.g.
+        // Long.MAX_VALUE) must not seed the tick baseline beyond any real clock, which would
+        // freeze decay/debt/ripening forever (every live tick would see dt <= 0).
+        farm.applyOfflineProgress(Math.min(data.savedAtMillis, nowMillis), nowMillis);
         return farm;
     }
 
