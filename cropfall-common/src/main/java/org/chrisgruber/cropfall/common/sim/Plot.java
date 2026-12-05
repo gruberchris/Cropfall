@@ -7,6 +7,16 @@ public final class Plot {
     public PlotState state = PlotState.GRASS;
     public CropType crop;
     public long plantedAtMillis;
+    /**
+     * Soil moisture 0..100 (see FarmState.MOISTURE_MAX). Decays linearly while GROWING;
+     * growth speed scales with it. Not persisted in save v1 — see SaveData.toFarmState.
+     */
+    public float moisture = 0f;
+    /**
+     * Legacy mirror of {@code moisture > 0}, maintained by FarmState for client/server
+     * rendering and the save-v1 boolean field until those migrate to moisture (save v2).
+     * Gameplay code must read {@link #moisture} instead.
+     */
     public boolean watered;
     public long readyAtMillis;
     public long witherAtMillis;

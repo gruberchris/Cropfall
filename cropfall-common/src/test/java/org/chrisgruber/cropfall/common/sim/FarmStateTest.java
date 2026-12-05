@@ -11,9 +11,12 @@ class FarmStateTest {
         assertFalse(farm.plow(1, 1));
         assertTrue(farm.plant(1, 1, CropType.WHEAT, 0));
         assertEquals(90, farm.coins);
+        // Keep the soil wet so the crop grows at nominal pace.
+        assertTrue(farm.water(1, 1, 0));
         farm.tick(59_000);
         assertEquals(PlotState.GROWING, farm.plot(1, 1).state);
-        farm.tick(60_000);
+        // Ready time may drift a hair from moisture decay debt; tick exactly onto it.
+        farm.tick(farm.plot(1, 1).readyAtMillis);
         assertEquals(PlotState.READY, farm.plot(1, 1).state);
         long units = farm.harvest(1, 1, 60_000);
         assertEquals(1, units); // harvest returns units harvested, not coins
@@ -90,8 +93,10 @@ class FarmStateTest {
         farm.plow(0, 0);
         assertFalse(farm.plant(0, 0, CropType.PUMPKIN, 0));
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        // Watering tops moisture to max instead of the old one-shot timestamp speedup.
         assertTrue(farm.water(0, 0, 1000));
-        assertFalse(farm.water(0, 0, 2000));
-        assertTrue(farm.plot(0, 0).readyAtMillis < 60_000);
+        assertEquals(FarmState.MOISTURE_MAX, farm.plot(0, 0).moisture, 0f);
+        assertEquals(60_000, farm.plot(0, 0).readyAtMillis); // nominal ready time untouched
+        assertFalse(farm.water(0, 0, 2000)); // saturated -> no-op
     }
 }

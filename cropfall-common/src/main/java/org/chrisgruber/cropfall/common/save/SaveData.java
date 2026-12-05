@@ -68,6 +68,10 @@ public final class SaveData {
             p.crop = d.crop;
             p.plantedAtMillis = d.plantedAtMillis;
             p.watered = d.watered;
+            // Save v1 has no moisture field. Derive initial moisture from the legacy flag so
+            // loaded soil matches the serialized view (wet save -> saturated soil). Real
+            // moisture persistence lands with save v2; schema stays untouched here.
+            p.moisture = d.watered ? FarmState.MOISTURE_MAX : 0f;
             p.readyAtMillis = d.readyAtMillis;
             p.witherAtMillis = d.witherAtMillis;
         }

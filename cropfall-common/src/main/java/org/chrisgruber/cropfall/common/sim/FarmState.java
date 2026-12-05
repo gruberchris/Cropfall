@@ -11,6 +11,19 @@ public final class FarmState {
     public static final int SAVE_VERSION = 1;
     public static final long WITHER_GRACE_SECONDS = 300;
 
+    /** Soil moisture scale: 0 (bone dry) .. MOISTURE_MAX (saturated). */
+    public static final float MOISTURE_MAX = 100f;
+    /** Linear decay: saturated soil dries to empty in ~3 game-hours of sim time. */
+    public static final long MOISTURE_DRY_SECONDS = 3 * 3600;
+    /** Moisture lost per simulated millisecond while GROWING (MOISTURE_MAX / dry seconds). */
+    static final float MOISTURE_DECAY_PER_MILLI = MOISTURE_MAX / (float) (MOISTURE_DRY_SECONDS * 1000L);
+    /** Below this residual, snap to exactly 0 so float dust can't keep soil "wet" forever. */
+    static final float MOISTURE_EPSILON = 0.01f;
+    /** Growth speed multiplier on fully dry soil: crops greatly slow (4x longer) but never stall outright. */
+    public static final float GROWTH_SCALE_DRY = 0.25f;
+    /** Growth speed multiplier on saturated soil: nominal growTimeSeconds pace. */
+    public static final float GROWTH_SCALE_WET = 1.0f;
+
     public final int width;
     public final int depth;
     public final Plot[][] plots;
@@ -21,6 +34,8 @@ public final class FarmState {
     public final Inventory inventory = new Inventory();
     /** Bumped on every visual change; renderer rebuilds mesh when this differs. Not serialized. */
     public transient long version = 0;
+    /** End of the last processed tick interval; drives per-tick moisture decay and growth debt. Not serialized. */
+    private long lastTickMillis = Long.MIN_VALUE;
 
     public FarmState(int width, int depth, long startingCoins) {
         if (width <= 0 || depth <= 0 || width > 64 || depth > 64) {
@@ -47,6 +62,7 @@ public final class FarmState {
         if (p.state != PlotState.GRASS) return false;
         p.state = PlotState.PLOWED;
         p.crop = null;
+        p.moisture = 0f;
         p.watered = false;
         version++;
         return true;
@@ -61,6 +77,7 @@ public final class FarmState {
         p.crop = crop;
         p.state = PlotState.GROWING;
         p.plantedAtMillis = nowMillis;
+        p.moisture = 0f; // freshly tilled soil is dry; the player must water it
         p.watered = false;
         long growMs = crop.growTimeSeconds * 1000L;
         p.readyAtMillis = nowMillis + growMs;
@@ -69,15 +86,18 @@ public final class FarmState {
         return true;
     }
 
+    /**
+     * Tops soil moisture up to {@link #MOISTURE_MAX}. Repeatable: re-watering a partially
+     * dry GROWING plot is allowed, but watering saturated soil (or any non-GROWING plot)
+     * is a no-op returning false. No timestamp surgery anymore — growth speed scales with
+     * moisture continuously in {@link #tick(long)} instead of the old one-shot 25% cut.
+     * nowMillis is unused (top-up is absolute) but kept for API stability.
+     */
     public boolean water(int x, int z, long nowMillis) {
         Plot p = plot(x, z);
-        if (p.state != PlotState.GROWING || p.watered) return false;
+        if (p.state != PlotState.GROWING || p.moisture >= MOISTURE_MAX) return false;
+        p.moisture = MOISTURE_MAX;
         p.watered = true;
-        // Watering cuts remaining time by 25%.
-        long remaining = Math.max(0, p.readyAtMillis - nowMillis);
-        long saved = remaining / 4;
-        p.readyAtMillis -= saved;
-        p.witherAtMillis -= saved;
         version++;
         return true;
     }
@@ -125,7 +145,35 @@ public final class FarmState {
         return gross;
     }
 
-    /** Advance growth/wither transitions. Safe to call at 20 Hz. */
+    /**
+     * Advance moisture decay, growth-rate scaling and state transitions. Safe to call at 20 Hz.
+     *
+     * <p>Mechanics per GROWING plot per tick interval [max(lastTick, plantedAt), now]:
+     * <ol>
+     *   <li>State transitions are checked FIRST against the current (already debt-adjusted)
+     *       timestamps. A crop whose ready time has passed ripens before this interval's
+     *       decay/debt is applied — this keeps exact-boundary ticks deterministic and the
+     *       wither-grace rules bit-for-bit intact.</li>
+     *   <li>Moisture decays linearly (clamped to 0) while GROWING only.</li>
+     *   <li>Growth speed scales linearly with post-decay moisture between
+     *       {@link #GROWTH_SCALE_DRY} and {@link #GROWTH_SCALE_WET}. Time lost versus nominal
+     *       pace is added as "debt" to readyAtMillis/witherAtMillis (equally, so the grace
+     *       window stays relative to actual ripening). Wet soil at fine tick granularity
+     *       accrues ~0 debt, i.e. nominal growTimeSeconds; dry soil takes ~4x longer.</li>
+     * </ol>
+     *
+     * <p>Approximation notes (documented choices):
+     * <ul>
+     *   <li>A crop that would ripen mid-interval ripens at the next boundary check — bounded
+     *       by one tick of dt. Debt is truncated to whole millis per tick.</li>
+     *   <li>Coarse/offline ticks (e.g. a single large {@link #applyOfflineProgress} jump)
+     *       under-apply dry slowdown: a crop past its nominal readyAt ripens immediately via
+     *       rule 1. That is deliberate — it guarantees a dry crop never withers beyond the
+     *       existing grace rules (READY → WITHER_GRACE_SECONDS → WITHERED), and moisture is
+     *       not persisted in save v1 anyway, so offline soil state starts out approximated.</li>
+     *   <li>Deterministic: only float/long arithmetic on passed-in nowMillis; no wall clock.</li>
+     * </ul>
+     */
     public void tick(long nowMillis) {
         for (int x = 0; x < width; x++) {
             for (int z = 0; z < depth; z++) {
@@ -138,11 +186,37 @@ public final class FarmState {
                     p.state = PlotState.WITHERED;
                     version++;
                 }
+                if (p.state != PlotState.GROWING) continue;
+
+                // Interval since the last processed tick, but never before this crop existed.
+                long dt = nowMillis - Math.max(lastTickMillis, p.plantedAtMillis);
+                if (dt <= 0) continue;
+
+                float m = p.moisture - MOISTURE_DECAY_PER_MILLI * dt;
+                if (m < MOISTURE_EPSILON) m = 0f; // snap out of float dust
+                boolean wasWet = p.watered;
+                p.moisture = m;
+                p.watered = m > 0f; // legacy mirror for client/server rendering
+                if (wasWet != p.watered) version++;
+
+                float scale = GROWTH_SCALE_DRY + (GROWTH_SCALE_WET - GROWTH_SCALE_DRY) * (m / MOISTURE_MAX);
+                long debt = (long) (dt * (1f - scale)); // >= 0 since scale <= GROWTH_SCALE_WET
+                if (debt > 0) {
+                    p.readyAtMillis += debt;
+                    p.witherAtMillis += debt; // keep grace relative to actual ripening
+                }
             }
         }
+        lastTickMillis = Math.max(lastTickMillis, nowMillis);
     }
 
-    /** Apply offline progress between lastSavedMillis and nowMillis. */
+    /**
+     * Apply offline progress between lastSavedMillis and nowMillis. Delegates to a single
+     * {@link #tick(long)}: moisture decays for still-growing plots and crops follow the
+     * normal ripen/wither rules (see tick's approximation notes). Moisture is not persisted
+     * in save v1, so loaded soil starts dry (or saturated if the legacy watered flag was set;
+     * see SaveData.toFarmState).
+     */
     public void applyOfflineProgress(long lastSavedMillis, long nowMillis) {
         if (nowMillis > lastSavedMillis) {
             tick(nowMillis);
