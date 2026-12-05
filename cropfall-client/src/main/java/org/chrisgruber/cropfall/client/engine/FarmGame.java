@@ -15,6 +15,7 @@ import static org.lwjgl.glfw.GLFW.GLFW_KEY_MINUS;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_EQUAL;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_R;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_RIGHT;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_S;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_SPACE;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_TAB;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_UP;
@@ -70,7 +71,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Engine loop: GLFW input + fixed-step sim (20 Hz) + damped orbit camera + Vulkan render each frame.
- * Controls: 1-5 tools, C cycle crop, click select+apply, Tab cycle, Space act,
+ * Controls: 1-5 tools, C cycle crop, S sell panel, click select+apply, Tab cycle, Space act,
  * H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
  */
 public final class FarmGame {
@@ -270,6 +271,20 @@ public final class FarmGame {
             my = y.get(0);
         }
 
+        // Market sell panel is modal: while open, every click is consumed by it (a row sells,
+        // the title/padding does nothing, and a click outside dismisses without touching the world).
+        if (input.sellPanelOpen) {
+            var click = org.chrisgruber.cropfall.client.ui.HudBuilder.hitTestSellPanel(mx, my, fbW, fbH, farm);
+            switch (click.action()) {
+                case OUTSIDE_PANEL -> input.sellPanelOpen = false;
+                case DEAD_ZONE -> { }
+                case SELL_CROP -> sellCropAtMarket(click.crop());
+                case SELL_ALL -> sellEverythingAtMarket();
+            }
+            updateTitle();
+            return;
+        }
+
         // Check if click hit bottom hotbar slots
         int slot = org.chrisgruber.cropfall.client.ui.HudBuilder.getClickedSlot(mx, my, fbW, fbH);
         if (slot != -1) {
@@ -325,6 +340,10 @@ public final class FarmGame {
                 input.crop = CropType.PUMPKIN;
             }
             case GLFW_KEY_5 -> input.tool = Tool.HARVEST;
+            case GLFW_KEY_S -> {
+                input.sellPanelOpen = !input.sellPanelOpen;
+                sound.play(SoundId.UI_CLICK);
+            }
             case GLFW_KEY_C -> input.cycleCrop(1);
             case GLFW_KEY_TAB -> cycleSelection(1);
             case GLFW_KEY_SPACE -> {
@@ -455,6 +474,31 @@ public final class FarmGame {
             log.info("harvest-all: +{} coins", total);
         }
         updateTitle();
+    }
+
+    /** Sells one crop's whole stack at its current market price; coin feedback via sound + log. */
+    private void sellCropAtMarket(CropType crop) {
+        long now = System.currentTimeMillis();
+        long units = farm.inventory.count(crop);
+        long earned = farm.sellHeld(crop, now);
+        if (earned > 0) {
+            sound.play(SoundId.SELL);
+            log.info("sold {}x {} at market price: +{} coins", units, crop.displayName, earned);
+        } else {
+            // Row vanished between paint and click (or empty stack): audible no-op instead of silence.
+            sound.play(SoundId.DENIED);
+        }
+    }
+
+    /** Sells every unit held at current market prices; coin feedback via sound + log. */
+    private void sellEverythingAtMarket() {
+        long earned = farm.sellEverything(System.currentTimeMillis());
+        if (earned > 0) {
+            sound.play(SoundId.SELL);
+            log.info("sold entire barn at market prices: +{} coins", earned);
+        } else {
+            sound.play(SoundId.DENIED);
+        }
     }
 
     private void updateTitle() {

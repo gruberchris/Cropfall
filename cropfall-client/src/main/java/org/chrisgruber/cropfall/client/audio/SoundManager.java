@@ -24,7 +24,7 @@ public final class SoundManager {
     private static final Logger log = LoggerFactory.getLogger(SoundManager.class);
 
     /** Distinct game actions with their own synthesized sound. */
-    public enum SoundId { PLOW, PLANT, WATER, HARVEST, DENIED, UI_CLICK, LEVEL_UP }
+    public enum SoundId { PLOW, PLANT, WATER, HARVEST, DENIED, UI_CLICK, LEVEL_UP, SELL }
 
     /** Number of OpenAL sources available for concurrent playback. */
     private static final int SOURCE_POOL_SIZE = 8;

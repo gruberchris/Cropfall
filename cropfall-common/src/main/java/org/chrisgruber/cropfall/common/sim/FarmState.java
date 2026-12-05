@@ -144,10 +144,11 @@ public final class FarmState {
     }
 
     /**
-     * Sell {@code units} of a crop at {@code pricePerUnit} coins each (price passed in for now;
-     * market pricing is a later wave). Fails cleanly: returns 0 and changes nothing when the
-     * player owns fewer units, or on non-positive units / negative price. Coins use the same
-     * saturating-add guard as elsewhere. Returns coins earned.
+     * Sell {@code units} of a crop at {@code pricePerUnit} coins each. Callers pass the current
+     * market price from {@link Market}; {@link #sellHeld} and {@link #sellEverything} wire that
+     * up for whole-stack sales. Fails cleanly: returns 0 and changes nothing when the player owns
+     * fewer units, or on non-positive units / negative price. Coins use the same saturating-add
+     * guard as elsewhere. Returns coins earned.
      */
     public long sell(CropType crop, long units, long pricePerUnit) {
         if (units <= 0 || pricePerUnit < 0) return 0;
@@ -157,6 +158,28 @@ public final class FarmState {
         coins = saturatingAdd(coins, gross);
         version++;
         return gross;
+    }
+
+    /**
+     * Sell every unit held of {@code crop} at its current market price ({@link Market#price},
+     * default seed). Convenience wrapper over {@link #sell}: returns coins earned, or 0 when the
+     * barn holds none (no inventory change, no version bump).
+     */
+    public long sellHeld(CropType crop, long timeMillis) {
+        return sell(crop, inventory.count(crop), Market.price(crop, timeMillis));
+    }
+
+    /**
+     * Sell every unit of every crop held at current market prices, in CropType ordinal order.
+     * Returns total coins earned; 0 when the barn is empty (nothing mutates). Each crop is priced
+     * independently at {@code timeMillis}, so one call is deterministic for a given (barn, time).
+     */
+    public long sellEverything(long timeMillis) {
+        long total = 0;
+        for (CropType crop : CropType.values()) {
+            total += sellHeld(crop, timeMillis);
+        }
+        return total;
     }
 
     /**

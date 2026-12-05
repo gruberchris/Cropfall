@@ -233,6 +233,102 @@ class HudBuilderTest {
         return count;
     }
 
+    // ---- Market sell panel (U-SELL-UI) ----
+
+    @Test
+    void sellPanelRowsFollowInventoryAndHitTestMapsClicks() {
+        FarmState farm = new FarmState(4, 4, 100);
+        farm.inventory.add(CropType.WHEAT, 2);
+        farm.inventory.add(CropType.PUMPKIN, 1); // CARROT deliberately left at zero: no row for it
+
+        var l = HudBuilder.sellPanelLayout(1280, 720, farm);
+        assertEquals(2, l.rows().size());
+        assertEquals(CropType.WHEAT, l.rows().get(0).crop(), "rows follow CropType ordinal order");
+        assertEquals(CropType.PUMPKIN, l.rows().get(1).crop());
+        assertTrue(l.sellAllY() > 0);
+        // Panel sits above the quick-controls legend strip and never under the top status bar.
+        assertTrue(l.y() >= 58);
+        assertTrue(l.y() + l.h() <= HudBuilder.hotbarStartY(720) - 24,
+                "panel must not overlap the legend strip / hotbar");
+
+        int sw = 1280;
+        int sh = 720;
+        int midX = l.x() + l.w() / 2;
+
+        var wheatClick = HudBuilder.hitTestSellPanel(midX, l.rows().get(0).y(), sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.SELL_CROP, wheatClick.action());
+        assertEquals(CropType.WHEAT, wheatClick.crop(), "row top edge is inclusive");
+
+        var pumpkinClick = HudBuilder.hitTestSellPanel(midX, l.rows().get(1).y() + HudBuilder.SELL_ROW_H - 1, sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.SELL_CROP, pumpkinClick.action());
+        assertEquals(CropType.PUMPKIN, pumpkinClick.crop(), "row bottom edge is exclusive");
+
+        var sellAllClick = HudBuilder.hitTestSellPanel(midX, l.sellAllY() + 2, sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.SELL_ALL, sellAllClick.action());
+
+        // Title bar and padding are dead zones: clicks there neither sell nor dismiss.
+        var titleClick = HudBuilder.hitTestSellPanel(midX, l.y() + 4, sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.DEAD_ZONE, titleClick.action());
+
+        // Outside the panel in any direction dismisses it.
+        assertEquals(HudBuilder.SellClickAction.OUTSIDE_PANEL,
+                HudBuilder.hitTestSellPanel(5, 5, sw, sh, farm).action());
+        assertEquals(HudBuilder.SellClickAction.OUTSIDE_PANEL,
+                HudBuilder.hitTestSellPanel(midX, l.y() + l.h() + 1, sw, sh, farm).action());
+        assertEquals(HudBuilder.SellClickAction.OUTSIDE_PANEL,
+                HudBuilder.hitTestSellPanel(l.x() - 1, l.y() + l.h() / 2.0, sw, sh, farm).action());
+    }
+
+    @Test
+    void sellPanelClampsTopOnVeryShortScreens() {
+        FarmState farm = new FarmState(4, 4, 100);
+        farm.inventory.add(CropType.WHEAT, 1);
+        farm.inventory.add(CropType.CARROT, 1);
+        farm.inventory.add(CropType.PUMPKIN, 1);
+        // 200px-tall window: the natural position would push the panel under the status bar.
+        var l = HudBuilder.sellPanelLayout(1280, 200, farm);
+        assertEquals(58, l.y(), "panel top clamps below the status bar on short screens");
+    }
+
+    @Test
+    void sellPanelBuildsDeterministicallyAndScalesWithStock() {
+        FarmState farm = new FarmState(4, 4, 100);
+        InputState input = new InputState();
+        input.hasSelection = true;
+        input.selX = 0;
+        input.selZ = 0;
+        input.sellPanelOpen = true;
+
+        // Empty barn: message-only panel still builds a valid mesh.
+        var emptyMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(emptyMesh);
+
+        // Full stock on the selected GROWING plot: worst-case HUD load (panel + inspector bar).
+        farm.inventory.add(CropType.WHEAT, 12);
+        farm.inventory.add(CropType.CARROT, 7);
+        farm.inventory.add(CropType.PUMPKIN, 3);
+        var fullMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(fullMesh);
+        assertTrue(fullMesh.vertices().length > emptyMesh.vertices().length,
+                "rows + sell-all row add geometry over the empty-barn message");
+
+        // Deterministic for identical inputs: prices derive only from (seed, crop, nowMillis).
+        var fullAgain = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertArrayEquals(fullMesh.vertices(), fullAgain.vertices());
+        assertArrayEquals(fullMesh.indices(), fullAgain.indices());
+
+        // Closing the panel removes exactly the overlay: back to the base HUD geometry.
+        input.sellPanelOpen = false;
+        var closedMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(closedMesh);
+        assertTrue(closedMesh.vertices().length < fullMesh.vertices().length);
+
+        // A different instant repaints (prices may shift) but stays a valid mesh.
+        input.sellPanelOpen = true;
+        var laterMesh = HudBuilder.build(1280, 720, farm, input, 30_000L + HudBuilder.SELL_ROW_H);
+        assertValidHudMesh(laterMesh);
+    }
+
     private static void assertValidHudMesh(FarmMeshBuilder.MeshData mesh) {
         assertTrue(mesh.vertices().length > 0);
         assertEquals(0, mesh.vertices().length % (4 * FarmMeshBuilder.VERTEX_FLOATS));

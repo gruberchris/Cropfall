@@ -30,6 +30,7 @@ final class SoundSynth {
             case DENIED -> denied();
             case UI_CLICK -> uiClick();
             case LEVEL_UP -> levelUp();
+            case SELL -> sell();
         };
     }
 
@@ -157,6 +158,16 @@ final class SoundSynth {
             s[i] += Math.sin(2 * Math.PI * 1800 * t) * env * 0.6;
             s[i] += (rnd.nextDouble() * 2 - 1) * env * 0.25;
         }
+        return toSamples(s, n);
+    }
+
+    /** Bright two-note "ka-ching" for market sales: G6 -> C7, distinct from the harvest arpeggio. ~320 ms. */
+    private static ShortBuffer sell() {
+        int noteMs = 90;
+        int n = ms(noteMs + 190);
+        double[] s = new double[n];
+        coinNote(s, 0, 1568.0, noteMs + 40);
+        coinNote(s, ms(noteMs), 2093.0, 150);
         return toSamples(s, n);
     }
 

@@ -99,4 +99,42 @@ class FarmStateTest {
         assertEquals(60_000, farm.plot(0, 0).readyAtMillis); // nominal ready time untouched
         assertFalse(farm.water(0, 0, 2000)); // saturated -> no-op
     }
+
+    @Test
+    void sellHeldUsesCurrentMarketPrice() {
+        FarmState farm = new FarmState(2, 2, 0);
+        long t = 3 * Market.DAY_MILLIS + 54_321L; // mid-series instant, not a day boundary
+        farm.inventory.add(CropType.CARROT, 4);
+
+        long earned = farm.sellHeld(CropType.CARROT, t);
+        assertEquals(4 * Market.price(CropType.CARROT, t), earned);
+        assertEquals(earned, farm.coins);
+        assertEquals(0, farm.inventory.count(CropType.CARROT)); // whole stack gone
+    }
+
+    @Test
+    void sellEverythingSellsWholeBarnAtMarketPrices() {
+        FarmState farm = new FarmState(2, 2, 10);
+        long t = 5 * Market.DAY_MILLIS + 7L;
+        farm.inventory.add(CropType.WHEAT, 3);
+        farm.inventory.add(CropType.CARROT, 2);
+        farm.inventory.add(CropType.PUMPKIN, 1);
+
+        long expected = 3 * Market.price(CropType.WHEAT, t)
+                + 2 * Market.price(CropType.CARROT, t)
+                + 1 * Market.price(CropType.PUMPKIN, t);
+        assertEquals(expected, farm.sellEverything(t));
+        assertTrue(farm.inventory.isEmpty());
+        assertEquals(10 + expected, farm.coins);
+    }
+
+    @Test
+    void sellingFromEmptyBarnIsANoOp() {
+        FarmState farm = new FarmState(2, 2, 7);
+        long versionBefore = farm.version;
+        assertEquals(0, farm.sellHeld(CropType.WHEAT, 123L)); // holds none
+        assertEquals(0, farm.sellEverything(123L)); // barn empty
+        assertEquals(versionBefore, farm.version); // nothing mutated, no renderer rebuild triggered
+        assertEquals(7, farm.coins);
+    }
 }
