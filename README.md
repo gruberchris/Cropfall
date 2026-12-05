@@ -28,12 +28,14 @@ Saves: `~/.cropfall/cropfall.save.json` (+ `.bak`). Automatically migrates legac
 | `C` | Cycle seed crop |
 | `Tab` / `Space` | Cycle selection / smart-act (plow→plant→water→harvest) |
 | `H` | Harvest all ready |
+| `S` | Open/close market sell panel (sell produce at market price) |
+| `E` | Buy the next land ring (expanding cost; farm grows up to 64×64) |
 | Arrows / `+` `-` / `R` | Orbit / zoom / reset camera |
 | `Esc` | Quit (saves on exit; autosave every 30 s on background thread) |
 
 ## Layout
 
-- `cropfall-common/` — pure-Java headless sim (`FarmState` 20 Hz tick, `CropType`, `SaveData` v1, atomic `FarmSave`, soak & torture tests). No LWJGL.
+- `cropfall-common/` — pure-Java headless sim (`FarmState` 20 Hz tick + land expansion, `CropType`, `SaveData` v2 with moisture/inventory, atomic `FarmSave`, soak & torture tests). No LWJGL.
 - `cropfall-client/` — GLFW `NO_API` + full Vulkan renderer (swapchain, depth, directional day/night lighting, push constants, fixed host-visible mesh buffers, 2-frames-in-flight), procedural 3D crops, orbit `Camera`, `FarmMeshBuilder`, procedural 2D in-game vector HUD (`HudBuilder`), juice & particle effects (`EffectManager`), `SoundManager` (OpenAL, silent fallback).
 - `cropfall-server/` — Authoritative game server session logic and NetTank-style ASCII protocol codec (`FarmSession`, `ProtocolCodec`, `FarmMessage`).
 - `scripts/` — Automated distribution packaging (`package-jlink.sh`, `package-jpackage.sh`).

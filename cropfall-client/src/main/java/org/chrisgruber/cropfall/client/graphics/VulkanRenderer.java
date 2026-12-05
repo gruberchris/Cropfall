@@ -286,11 +286,17 @@ public final class VulkanRenderer implements Renderer {
     /** Sky pass push block: invViewProj + sunDir + horizonColor + zenithColor = 112 B. */
     private static final int SKY_PUSH_BYTES = 112;
     private static final long UINT64_MAX = ~0L;
-    private static final int MAX_PLOTS = 64 * 64;
     private static final int VERTEX_FLOATS = FarmMeshBuilder.VERTEX_FLOATS;
-    private static final int MAX_QUADS_PER_PLOT = 32;
-    private static final long VERTEX_BUFFER_SIZE = (1L + (long) MAX_QUADS_PER_PLOT * MAX_PLOTS) * 4 * VERTEX_FLOATS * Float.BYTES;
-    private static final long INDEX_BUFFER_SIZE = (1L + (long) MAX_QUADS_PER_PLOT * MAX_PLOTS) * 6 * Integer.BYTES;
+    /**
+     * Fixed mesh buffers sized from the shared worst-case budgets: scene (skirt + every plot at
+     * QUADS_PER_PLOT on a MAX_FARM_SIZE farm + full effect pool) plus the HUD budget. The old
+     * 32-quads-per-plot figure predated the rich crop models and would have overflowed on a fully
+     * cultivated max-size farm; uploadCombinedMesh tripwires any breach with exact numbers.
+     */
+    private static final long MAX_MESH_QUADS = FarmMeshBuilder.MAX_SCENE_QUADS + HudBuilder.MAX_HUD_QUADS;
+    /** Package-private for tests: FarmMeshBuilderTest pins these against the shared budgets. */
+    static final long VERTEX_BUFFER_SIZE = MAX_MESH_QUADS * 4L * VERTEX_FLOATS * Float.BYTES;
+    static final long INDEX_BUFFER_SIZE = MAX_MESH_QUADS * 6L * Integer.BYTES;
 
     private long window;
     private VkInstance instance;
@@ -1403,16 +1409,26 @@ public final class VulkanRenderer implements Renderer {
         int totalVertFloats = v3D.length + vHud.length;
         int totalIndices = i3D.length + iHud.length;
 
+        // Tripwire: the fixed buffers are sized from FarmMeshBuilder.MAX_SCENE_QUADS +
+        // HudBuilder.MAX_HUD_QUADS, and neither builder's emitters bounds-check. A breach means a
+        // budget constant drifted from what the emitters actually write — fail loudly with exact
+        // numbers instead of mapping memory past the allocation (UB) or crashing mid-frame.
+        long vBytes = (long) totalVertFloats * Float.BYTES;
+        long iBytes = (long) totalIndices * Integer.BYTES;
+        if (vBytes > VERTEX_BUFFER_SIZE || iBytes > INDEX_BUFFER_SIZE) {
+            throw new IllegalStateException("mesh exceeds fixed buffer capacity: verts=" + vBytes
+                    + "/" + VERTEX_BUFFER_SIZE + " bytes, indices=" + iBytes + "/" + INDEX_BUFFER_SIZE
+                    + " (budget quads=" + MAX_MESH_QUADS + ")");
+        }
+
         try (MemoryStack stack = MemoryStack.stackPush()) {
             PointerBuffer pData = stack.mallocPointer(1);
-            long vBytes = (long) totalVertFloats * Float.BYTES;
             check(vkMapMemory(device, vertexMemory, 0, vBytes, 0, pData), "vkMap vertex");
             var fb = pData.getByteBuffer(0, (int) vBytes).asFloatBuffer();
             fb.put(v3D);
             if (vHud.length > 0) fb.put(vHud);
             vkUnmapMemory(device, vertexMemory);
 
-            long iBytes = (long) totalIndices * Integer.BYTES;
             check(vkMapMemory(device, indexMemory, 0, iBytes, 0, pData), "vkMap index");
             var ib = pData.getByteBuffer(0, (int) iBytes).asIntBuffer();
             ib.put(i3D);

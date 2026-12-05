@@ -6,6 +6,9 @@ import java.util.List;
 /**
  * Headless farm simulation. No LWJGL imports allowed here (server-ready rule).
  * Fixed-step tick: call {@link #tick(long)} from game loop at ~20 Hz with nowMillis.
+ * The farm starts at whatever extent it is constructed with and can grow one ring per side via
+ * {@link #expand()} up to {@link #MAX_FARM_SIZE}; saves persist the current extent, so expanded
+ * farms round-trip through the unchanged v2 schema with no migration.
  */
 public final class FarmState {
     /**
@@ -15,6 +18,16 @@ public final class FarmState {
      */
     public static final int SAVE_VERSION = 2;
     public static final long WITHER_GRACE_SECONDS = 300;
+
+    /** Hard cap per axis: the constructor rejects larger farms and {@link #expand()} stops here. */
+    public static final int MAX_FARM_SIZE = 64;
+
+    /**
+     * Coins charged per newly claimed tile when expanding (see {@link #expansionCost()}).
+     * Calibration anchor: the first ring on a fresh 20x20 farm claims 84 tiles = 420 coins,
+     * roughly two dozen wheat cycles of profit — an early-game goal, not a wall.
+     */
+    public static final long EXPANSION_COST_PER_TILE = 5;
 
     /** Soil moisture scale: 0 (bone dry) .. MOISTURE_MAX (saturated). */
     public static final float MOISTURE_MAX = 100f;
@@ -29,9 +42,20 @@ public final class FarmState {
     /** Growth speed multiplier on saturated soil: nominal growTimeSeconds pace. */
     public static final float GROWTH_SCALE_WET = 1.0f;
 
-    public final int width;
-    public final int depth;
-    public final Plot[][] plots;
+    /**
+     * Current farm extent. NOT final: {@link #expand()} grows the farm by one ring on every side
+     * (up to {@link #MAX_FARM_SIZE}) and reallocates {@link #plots}. Readers must not cache these
+     * across an expand() call; the single-threaded input loop makes that a non-issue in practice.
+     */
+    public int width;
+    public int depth;
+    /**
+     * Plot grid, indexed [x][z] over the CURRENT extent. The array reference is replaced by
+     * {@link #expand()}; existing plots are copied (re-indexed +1 on each axis) so their world
+     * positions — which the client derives from (x, z) and the centered extent formula — stay
+     * bit-identical across an expansion.
+     */
+    public Plot[][] plots;
     public long coins;
     public long xp;
     public int level = 1;
@@ -47,8 +71,8 @@ public final class FarmState {
     private long lastTickMillis = Long.MIN_VALUE;
 
     public FarmState(int width, int depth, long startingCoins) {
-        if (width <= 0 || depth <= 0 || width > 64 || depth > 64) {
-            throw new IllegalArgumentException("farm must be 1..64 per axis");
+        if (width <= 0 || depth <= 0 || width > MAX_FARM_SIZE || depth > MAX_FARM_SIZE) {
+            throw new IllegalArgumentException("farm must be 1.." + MAX_FARM_SIZE + " per axis");
         }
         this.width = width;
         this.depth = depth;
@@ -64,6 +88,70 @@ public final class FarmState {
     public Plot plot(int x, int z) {
         if (x < 0 || z < 0 || x >= width || z >= depth) throw new IllegalArgumentException("plot out of bounds");
         return plots[x][z];
+    }
+
+    /** True when {@link #expand()} could grow the farm: both axes have room for one more ring. */
+    public boolean canExpand() {
+        return width + 2 <= MAX_FARM_SIZE && depth + 2 <= MAX_FARM_SIZE;
+    }
+
+    /**
+     * Coins for the next ring purchase, derived purely from the current extent — nothing extra is
+     * persisted, so saves of any size round-trip through the unchanged v2 schema. A ring adds one
+     * tile column/row on every side: {@code (w+2)(d+2) - w*d = 2w + 2d + 4} new tiles, each at
+     * {@link #EXPANSION_COST_PER_TILE}. The cost therefore escalates with farm size (every ring
+     * costs more than the last) without any hidden counter. Meaningless once {@link #canExpand()}
+     * is false — callers must check that first.
+     */
+    public long expansionCost() {
+        return EXPANSION_COST_PER_TILE * (2L * width + 2L * depth + 4L);
+    }
+
+    /**
+     * Buy the next land ring: grows the farm by one tile on every side (width/depth +2) and claims
+     * it as fresh GRASS soil. Existing plots are re-indexed +1 on each axis into a new grid, so
+     * their world positions stay bit-identical (the client centers the extent formula on the farm)
+     * and every field — state, crop, moisture, timestamps — carries over exactly.
+     *
+     * <p>Fails cleanly with no mutation (coins, plots, version untouched) when the farm is at the
+     * {@link #MAX_FARM_SIZE} cap on either axis or coins are short of {@link #expansionCost()}.
+     * On success deducts the cost and bumps {@link #version} once. Note: ring growth needs room on
+     * BOTH axes, so an odd-sized farm at 63 is stuck even though one axis alone could grow — a
+     * deliberate simplification (rings stay symmetric).
+     */
+    public boolean expand() {
+        if (!canExpand()) return false;
+        long cost = expansionCost();
+        if (coins < cost) return false;
+        coins -= cost;
+        int newWidth = width + 2;
+        int newDepth = depth + 2;
+        // Fresh default soil everywhere first (x/z are final, so every tile needs its own object);
+        // the old plots' fields then overwrite their shifted positions.
+        Plot[][] grown = new Plot[newWidth][newDepth];
+        for (int x = 0; x < newWidth; x++) {
+            for (int z = 0; z < newDepth; z++) {
+                grown[x][z] = new Plot(x, z);
+            }
+        }
+        for (int x = 0; x < width; x++) {
+            for (int z = 0; z < depth; z++) {
+                Plot old = plots[x][z];
+                Plot p = grown[x + 1][z + 1]; // re-indexed +1 per axis: world positions stay exact
+                p.state = old.state;
+                p.crop = old.crop;
+                p.plantedAtMillis = old.plantedAtMillis;
+                p.moisture = old.moisture;
+                p.watered = old.watered;
+                p.readyAtMillis = old.readyAtMillis;
+                p.witherAtMillis = old.witherAtMillis;
+            }
+        }
+        plots = grown;
+        width = newWidth;
+        depth = newDepth;
+        version++;
+        return true;
     }
 
     public boolean plow(int x, int z) {

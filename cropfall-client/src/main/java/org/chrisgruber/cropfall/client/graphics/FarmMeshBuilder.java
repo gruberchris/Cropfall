@@ -15,6 +15,23 @@ public final class FarmMeshBuilder {
     public static final float PLOT_SIZE = 1.0f;
     public static final int VERTEX_FLOATS = 9;
 
+    /**
+     * Worst-case quads one plot can emit: ground(1) + furrows(3, tilled only) + heaviest crop
+     * geometry (wheat READY = 40) = 44, plus the selection ring's 4 quads on the selected plot
+     * (max 45 there). 48 keeps a small safety margin over all of those.
+     */
+    public static final int QUADS_PER_PLOT = 48;
+
+    /**
+     * Hard upper bound on scene quads for ANY farm within {@link FarmState#MAX_FARM_SIZE}:
+     * skirt(1) + every plot at {@link #QUADS_PER_PLOT} + the full effect pool budget. VulkanRenderer
+     * sizes its fixed vertex/index buffers from this plus {@code HudBuilder.MAX_HUD_QUADS}, so the
+     * two can never drift apart — keep emitters within these budgets or the tripwire in
+     * uploadCombinedMesh fires.
+     */
+    public static final int MAX_SCENE_QUADS =
+            1 + FarmState.MAX_FARM_SIZE * FarmState.MAX_FARM_SIZE * QUADS_PER_PLOT + EffectManager.EFFECT_QUAD_BUDGET;
+
     public record MeshData(float[] vertices, int[] indices) {}
 
     private FarmMeshBuilder() {}
@@ -41,9 +58,10 @@ public final class FarmMeshBuilder {
 
     public static MeshData build(FarmState farm, int selX, int selZ, EffectManager effects, long nowMillis) {
         int n = farm.width * farm.depth;
-        // Per plot worst case: ground(1) + furrows(3, tilled only) + crop geometry (wheat READY = 40),
-        // so 48 quads/plot is a safe bound. Plus 1 skirt quad and particle effects slack.
-        int maxQuads = 1 + n * 48 + 400;
+        // Per plot worst case: QUADS_PER_PLOT (ground + furrows + heaviest crop + selection ring).
+        // Effects reserve the full pool budget only when an emitter is attached — the old flat +400
+        // slack was below what 256 particles + 64 badges can actually write (see EFFECT_QUAD_BUDGET).
+        int maxQuads = 1 + n * QUADS_PER_PLOT + (effects != null ? EffectManager.EFFECT_QUAD_BUDGET : 0);
         float[] v = new float[maxQuads * 4 * VERTEX_FLOATS];
         int[] idx = new int[maxQuads * 6];
         int[] cursor = {0, 0}; // [vertex-float cursor, index cursor]

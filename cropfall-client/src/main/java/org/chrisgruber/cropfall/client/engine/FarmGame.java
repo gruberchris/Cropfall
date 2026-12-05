@@ -8,6 +8,7 @@ import static org.lwjgl.glfw.GLFW.GLFW_KEY_4;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_5;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_C;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_DOWN;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_E;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_H;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_LEFT;
@@ -71,8 +72,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Engine loop: GLFW input + fixed-step sim (20 Hz) + damped orbit camera + Vulkan render each frame.
- * Controls: 1-5 tools, C cycle crop, S sell panel, click select+apply, Tab cycle, Space act,
- * H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
+ * Controls: 1-5 tools, C cycle crop, S sell panel, E expand farm, click select+apply, Tab cycle,
+ * Space act, H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
  */
 public final class FarmGame {
     private static final Logger log = LoggerFactory.getLogger(FarmGame.class);
@@ -344,6 +345,7 @@ public final class FarmGame {
                 input.sellPanelOpen = !input.sellPanelOpen;
                 sound.play(SoundId.UI_CLICK);
             }
+            case GLFW_KEY_E -> expandFarm();
             case GLFW_KEY_C -> input.cycleCrop(1);
             case GLFW_KEY_TAB -> cycleSelection(1);
             case GLFW_KEY_SPACE -> {
@@ -499,6 +501,28 @@ public final class FarmGame {
         } else {
             sound.play(SoundId.DENIED);
         }
+    }
+
+    /**
+     * Buys the next land ring via {@link FarmState#expand()}: ka-ching on success, DENIED with a
+     * reason in the log when at the cap or short on coins. The renderer needs no rebuild plumbing —
+     * it rebuilds the whole mesh from the farm every frame and sizes its buffers for MAX_FARM_SIZE.
+     */
+    private void expandFarm() {
+        if (!farm.canExpand()) {
+            sound.play(SoundId.DENIED);
+            log.info("expansion refused: farm already at the {}x{} cap", farm.width, farm.depth);
+            return;
+        }
+        long cost = farm.expansionCost();
+        if (farm.coins < cost) {
+            sound.play(SoundId.DENIED);
+            log.info("expansion refused: next ring costs {} coins, have {}", cost, farm.coins);
+            return;
+        }
+        farm.expand(); // re-checked internally; cannot fail between the two checks (single-threaded input)
+        sound.play(SoundId.SELL);
+        log.info("expanded farm to {}x{} for {} coins", farm.width, farm.depth, cost);
     }
 
     private void updateTitle() {

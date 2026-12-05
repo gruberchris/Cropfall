@@ -1,6 +1,7 @@
 package org.chrisgruber.cropfall.client.graphics;
 
 import static org.junit.jupiter.api.Assertions.*;
+import org.chrisgruber.cropfall.client.ui.HudBuilder;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.chrisgruber.cropfall.common.sim.Plot;
@@ -285,5 +286,81 @@ class FarmMeshBuilderTest {
         big.tick(readyTime);
         var stressMesh = FarmMeshBuilder.build(big, 0, 0, readyTime);
         assertTrue(stressMesh.vertices().length > 0);
+    }
+
+    /** Fills every EffectManager pool slot so emit() writes its full worst-case quad budget. */
+    private static EffectManager fullyActiveEffects(long nowMillis) {
+        EffectManager effects = new EffectManager();
+        // Each spawnHarvest adds 1 badge + 8 particles; 64 calls saturate both pools (256 / 64).
+        for (int i = 0; i < 64; i++) {
+            effects.spawnHarvest(i * 0.01f, i * 0.02f, 1, 1, nowMillis);
+        }
+        return effects;
+    }
+
+    /**
+     * Absolute worst case: a max-size (64x64) farm fully planted with the heaviest crop geometry
+     * (wheat READY), one selected plot (ring quads) and every effect pool slot active. Must not
+     * overflow the builder's allocation, and must stay within MAX_SCENE_QUADS — the constant
+     * VulkanRenderer sizes its fixed buffers from.
+     */
+    @Test
+    void maxSizeFarmWithFullEffectsStaysWithinSceneBudget() {
+        FarmState farm = new FarmState(FarmState.MAX_FARM_SIZE, FarmState.MAX_FARM_SIZE, 1_000_000);
+        for (int x = 0; x < farm.width; x++) {
+            for (int z = 0; z < farm.depth; z++) {
+                assertTrue(farm.plow(x, z));
+                assertTrue(farm.plant(x, z, CropType.WHEAT, 0));
+            }
+        }
+        long readyTime = farm.plot(0, 0).readyAtMillis + 100; // single tick ripens everything (rule 1)
+        farm.tick(readyTime);
+
+        EffectManager effects = fullyActiveEffects(readyTime);
+        var mesh = FarmMeshBuilder.build(farm, 0, 0, effects, readyTime);
+
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads > 0);
+        assertTrue(quads <= FarmMeshBuilder.MAX_SCENE_QUADS,
+                "scene emitted " + quads + " quads, budget is " + FarmMeshBuilder.MAX_SCENE_QUADS);
+        int maxVert = mesh.vertices().length / FarmMeshBuilder.VERTEX_FLOATS - 1;
+        for (int i : mesh.indices()) {
+            assertTrue(i >= 0 && i <= maxVert, "Index " + i + " out of range");
+        }
+    }
+
+    /**
+     * Regression: the old flat +400 effect slack was below what the pools can write (2240 quads),
+     * so a small farm with saturated effects would throw ArrayIndexOutOfBoundsException mid-frame.
+     * A tiny farm with every pool slot active must build cleanly within the corrected budget.
+     */
+    @Test
+    void tinyFarmWithFullEffectsDoesNotOverflow() {
+        FarmState farm = new FarmState(2, 2, 500);
+        long now = 1_000L;
+        EffectManager effects = fullyActiveEffects(now);
+        var mesh = FarmMeshBuilder.build(farm, 0, 0, effects, now);
+
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads <= FarmMeshBuilder.MAX_SCENE_QUADS);
+        // Sanity: the effect geometry really is in there (skirt + 4 grounds alone would be 5).
+        assertTrue(quads > 1 + EffectManager.EFFECT_QUAD_BUDGET / 2,
+                "expected near-full effect budget in mesh, got " + quads + " quads");
+    }
+
+    /**
+     * Drift guard: VulkanRenderer's fixed buffers are sized from the shared scene+HUD budgets.
+     * The old renderer hardcoded its own per-plot figure (32) that predated the rich crop models;
+     * this assertion fails loudly if either side is ever re-hardcoded smaller than the other.
+     */
+    @Test
+    void vulkanBuffersCoverWorstCaseSceneAndHud() {
+        long worstCaseQuads = FarmMeshBuilder.MAX_SCENE_QUADS + HudBuilder.MAX_HUD_QUADS;
+        long worstCaseVerts = worstCaseQuads * 4L * FarmMeshBuilder.VERTEX_FLOATS * Float.BYTES;
+        long worstCaseIdx = worstCaseQuads * 6L * Integer.BYTES;
+        assertTrue(VulkanRenderer.VERTEX_BUFFER_SIZE >= worstCaseVerts,
+                "vertex buffer " + VulkanRenderer.VERTEX_BUFFER_SIZE + " < worst case " + worstCaseVerts);
+        assertTrue(VulkanRenderer.INDEX_BUFFER_SIZE >= worstCaseIdx,
+                "index buffer " + VulkanRenderer.INDEX_BUFFER_SIZE + " < worst case " + worstCaseIdx);
     }
 }

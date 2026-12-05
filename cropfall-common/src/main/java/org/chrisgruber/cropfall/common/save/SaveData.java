@@ -22,6 +22,11 @@ import org.chrisgruber.cropfall.common.sim.PlotState;
  *       old tooling, but loading ignores it: the mirror is always re-derived from moisture.</li>
  * </ul>
  *
+ * <p>Farm expansion ({@link FarmState#expand()}) needs NO schema change: {@code width}/{@code depth}
+ * already persist the current extent and every tile (including freshly claimed GRASS ring tiles)
+ * gets a plot row, so an expanded farm saves and reloads at its grown size with all plot state
+ * intact. Older, smaller saves simply load at their recorded extent.
+ *
  * <p>Load tolerance (corrupt saves must never crash the loader): missing/empty inventory is fine
  * (v1 files) and explicit JSON nulls for {@code plots}/{@code inventory} are tolerated, unknown
  * crop names are skipped, non-positive units are skipped (not clamped — a

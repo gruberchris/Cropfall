@@ -26,7 +26,9 @@ public final class Camera {
     }
 
     public void zoom(float factor) {
-        targetDistance = Math.max(8f, Math.min(60f, targetDistance * factor));
+        // Max 140 (not the old 60): a MAX_FARM_SIZE farm spans ~70 world units plus skirt, and
+        // only a full zoom-out frames it whole. Far plane is 200, so eye+corner stays in range.
+        targetDistance = Math.max(8f, Math.min(140f, targetDistance * factor));
     }
 
     /** Eases the current state toward the targets; call once per frame with a clamped dt. */

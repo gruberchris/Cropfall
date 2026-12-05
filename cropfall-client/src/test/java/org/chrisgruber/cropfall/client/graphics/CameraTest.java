@@ -65,7 +65,7 @@ class CameraTest {
     void zoomEasesTowardTargetAndRespectsLimits() {
         Camera cam = new Camera();
         float distBefore = cam.distance();
-        cam.zoom(0.0001f); // target distance clamped to the 8..60 range
+        cam.zoom(0.0001f); // target distance clamped to the 8..140 range
         assertEquals(distBefore, cam.distance(), 1e-6f);
         for (int i = 0; i < 240; i++) cam.update(1f / 60f);
         assertEquals(8f, cam.distance(), 1e-3f); // converged to the clamped target
@@ -73,7 +73,13 @@ class CameraTest {
         cam.zoom(1.1f);
         float midGlide = cam.distance();
         for (int i = 0; i < 5; i++) cam.update(1f / 60f);
-        assertTrue(cam.distance() > midGlide && cam.distance() <= 60f, "eases up toward clamped target");
+        assertTrue(cam.distance() > midGlide && cam.distance() <= 140f, "eases up toward clamped target");
+
+        // The far limit must frame a whole MAX_FARM_SIZE farm (~70 world units + skirt):
+        // repeated zoom-out converges to exactly the clamp, never past it.
+        for (int i = 0; i < 100; i++) cam.zoom(1.5f);
+        for (int i = 0; i < 600; i++) cam.update(1f / 60f);
+        assertEquals(140f, cam.distance(), 1e-3f);
     }
 
     @Test

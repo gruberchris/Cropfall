@@ -31,8 +31,10 @@ public final class HudBuilder {
      * Vertex budget for one HUD build. Raised 1200 -> 1600 with the market sell panel: a full
      * panel (title + 3 crop rows + sell-all row) adds ~470 quads on top of the ~820-quad base
      * HUD, and the emitters below have no bounds checks — overflow would throw mid-frame.
+     * Public because VulkanRenderer sizes its fixed buffers from this plus
+     * {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
      */
-    private static final int MAX_HUD_QUADS = 1600;
+    public static final int MAX_HUD_QUADS = 1600;
 
     /**
      * Soil moisture (0..{@link FarmState#MOISTURE_MAX}) below which a GROWING plot's inspector
@@ -330,7 +332,7 @@ public final class HudBuilder {
         int startY = hotbarStartY(sh);
 
         // --- Controls Legend Strip (directly above hotbar) ---
-        String legend = "1-5 TOOL | C CROP | TAB SEL | SPACE ACT | H HARVEST ALL | S SELL";
+        String legend = "1-5 TOOL | C CROP | TAB SEL | SPACE ACT | H HARVEST ALL | S SELL | E EXPAND";
         int legSize = 10;
         int legTw = textWidth(legend, legSize);
         int stripW = Math.max(HOTBAR_TOTAL_W + 40, legTw + 24);

@@ -8,6 +8,20 @@ public final class EffectManager {
     private static final int MAX_PARTICLES = 256;
     private static final int MAX_BADGES = 64;
 
+    /** Quads one particle/badge cube costs: {@link #emitSmallCube} draws 5 faces (no bottom). */
+    private static final int CUBE_QUADS = 5;
+    /** Cubes per floating badge: main diamond plus two accent wings. */
+    private static final int BADGE_CUBES = 3;
+
+    /**
+     * Worst-case quads {@link #emit} can write in one frame with every pool slot active:
+     * particles (5 quads each) + badges (3 cubes each). FarmMeshBuilder reserves exactly this much
+     * slack on top of the per-plot scene budget, and VulkanRenderer sizes its fixed buffers from
+     * the combined total — the emitters have no bounds checks, so these constants are the only
+     * thing standing between a busy frame and an ArrayIndexOutOfBoundsException mid-render.
+     */
+    public static final int EFFECT_QUAD_BUDGET = MAX_PARTICLES * CUBE_QUADS + MAX_BADGES * BADGE_CUBES * CUBE_QUADS;
+
     private static final class Particle {
         boolean active;
         float x, y, z;
