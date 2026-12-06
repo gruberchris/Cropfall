@@ -740,17 +740,18 @@ public final class HudBuilder {
         // ArrayIndexOutOfBoundsException mid-frame. Fail loudly with exact numbers instead. One
         // int compare per quad, no allocation; the element name isn't available this deep, so the
         // quad's screen position is the cheap hint.
-        if (cursor[0] + 36 > MAX_BUILD_FLOATS) {
-            throw new IllegalStateException("HUD exceeds quad budget: emitted " + (cursor[0] / 36)
+        if (cursor[0] + 4 * FarmMeshBuilder.VERTEX_FLOATS > MAX_BUILD_FLOATS) {
+            throw new IllegalStateException("HUD exceeds quad budget: emitted " + (cursor[0] / (4 * FarmMeshBuilder.VERTEX_FLOATS))
                     + "/" + MAX_HUD_QUADS + " quads, next at (" + x0 + "," + y0 + ")"
                     + " — re-measure with HudBuilderTest's saturation tests before raising the cap");
         }
         int base = cursor[0] / FarmMeshBuilder.VERTEX_FLOATS;
         int vc = cursor[0];
+        int vf = FarmMeshBuilder.VERTEX_FLOATS;
         putV(v, vc, x0, y0, r, g, b);
-        putV(v, vc + 9, x1, y1, r, g, b);
-        putV(v, vc + 18, x2, y2, r, g, b);
-        putV(v, vc + 27, x3, y3, r, g, b);
+        putV(v, vc + vf, x1, y1, r, g, b);
+        putV(v, vc + 2 * vf, x2, y2, r, g, b);
+        putV(v, vc + 3 * vf, x3, y3, r, g, b);
 
         int ic = cursor[1];
         idx[ic] = base;
@@ -760,10 +761,11 @@ public final class HudBuilder {
         idx[ic + 4] = base + 1;
         idx[ic + 5] = base + 3;
 
-        cursor[0] += 36;
+        cursor[0] += 4 * FarmMeshBuilder.VERTEX_FLOATS;
         cursor[1] += 6;
     }
 
+    /** Single vertex write point for HUD quads: alpha is always 1.0 until A3 motion threads it through. */
     private static void putV(float[] v, int o, float x, float y, float r, float g, float b) {
         v[o] = x;
         v[o + 1] = y;
@@ -774,6 +776,7 @@ public final class HudBuilder {
         v[o + 6] = 0.0f;
         v[o + 7] = 0.0f;
         v[o + 8] = 1.0f;
+        v[o + 9] = 1.0f;
     }
 
     // ---- Vector Segment Font Renderer ----

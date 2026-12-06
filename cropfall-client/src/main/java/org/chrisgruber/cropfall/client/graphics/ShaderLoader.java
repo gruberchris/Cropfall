@@ -67,9 +67,11 @@ public final class ShaderLoader {
             layout(location = 0) in vec3 inPos;
             layout(location = 1) in vec3 inColor;
             layout(location = 2) in vec3 inNormal;
+            layout(location = 3) in float inAlpha; // A3: vertex format's trailing alpha (opaque geometry writes 1.0)
             layout(location = 0) out vec3 vColor;
             layout(location = 1) out vec3 vNormal;
             layout(location = 2) out vec3 vWorldPos;
+            layout(location = 3) out float vAlpha;
             """ + SWAY_GLSL + """
             void main() {
                 float s = windSway(inPos, pc.windTime.x);
@@ -78,6 +80,7 @@ public final class ShaderLoader {
                 vColor = inColor;
                 vNormal = inNormal;
                 vWorldPos = pos; // swayed position: shadows follow the sway
+                vAlpha = inAlpha;
             }
             """;
 
@@ -105,6 +108,7 @@ public final class ShaderLoader {
             layout(location = 0) in vec3 vColor;
             layout(location = 1) in vec3 vNormal;
             layout(location = 2) in vec3 vWorldPos;
+            layout(location = 3) in float vAlpha;
             layout(location = 0) out vec4 outColor;
 
             """ + COLOR_GLSL + """
@@ -138,9 +142,10 @@ public final class ShaderLoader {
 
             void main() {
                 // HUD pass-through: no light, shadow or fog — decode to linear so the post
-                // pass's single encode round-trips the authored color unchanged.
+                // pass's single encode round-trips the authored color unchanged. Alpha carries
+                // A3 motion fades (toasts/labels/intro); opaque quads write 1.0 and are unchanged.
                 if (pc.ambient.w > 0.5) {
-                    outColor = vec4(srgbToLinear(vColor), 1.0);
+                    outColor = vec4(srgbToLinear(vColor), vAlpha);
                     return;
                 }
 
@@ -165,7 +170,8 @@ public final class ShaderLoader {
                 float fog = clamp(1.0 - exp(-ubo.fogColor.a * dist), 0.0, 0.55);
                 col = mix(col, srgbToLinear(ubo.fogColor.rgb), fog);
 
-                outColor = vec4(col, 1.0); // LINEAR; post pass tonemaps + encodes
+                outColor = vec4(col, vAlpha); // LINEAR; post pass tonemaps + encodes. Scene geometry
+                // writes alpha 1.0, so blending is a no-op there; ripple rings/particles may fade.
             }
             """;
 

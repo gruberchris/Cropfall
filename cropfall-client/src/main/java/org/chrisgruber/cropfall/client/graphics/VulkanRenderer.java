@@ -1393,10 +1393,14 @@ public final class VulkanRenderer implements Renderer {
                         .binding(0)
                         .stride(VERTEX_FLOATS * Float.BYTES)
                         .inputRate(org.lwjgl.vulkan.VK10.VK_VERTEX_INPUT_RATE_VERTEX);
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(3, stack);
+                // A3 alpha channel: the vertex format's trailing float (offset 9*4=36 B) is a new
+                // location-3 attribute. Opaque geometry writes 1.0; motion-driven HUD quads, labels
+                // and ripple rings write less and blend via the attachment state below.
+                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(4, stack);
                 attrs.get(0).binding(0).location(0).format(VK_FORMAT_R32G32B32_SFLOAT).offset(0);
                 attrs.get(1).binding(0).location(1).format(VK_FORMAT_R32G32B32_SFLOAT).offset(3 * Float.BYTES);
                 attrs.get(2).binding(0).location(2).format(VK_FORMAT_R32G32B32_SFLOAT).offset(6 * Float.BYTES);
+                attrs.get(3).binding(0).location(3).format(org.lwjgl.vulkan.VK12.VK_FORMAT_R32_SFLOAT).offset(9 * Float.BYTES);
                 VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
                         .pVertexBindingDescriptions(binding)
@@ -1431,7 +1435,17 @@ public final class VulkanRenderer implements Renderer {
                         .stencilTestEnable(false);
                 VkPipelineColorBlendAttachmentState.Buffer blendAttachment =
                         VkPipelineColorBlendAttachmentState.calloc(1, stack)
-                                .blendEnable(false)
+                                // A3 alpha blending: standard src-over. Every opaque emitter writes
+                                // alpha 1.0, so scene/dressing pixels are unchanged; only motion-driven
+                                // HUD quads, floating labels and ripple rings actually blend. Both the
+                                // scene and HUD pipelines are created from this same attachment state.
+                                .blendEnable(true)
+                                .srcColorBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_SRC_ALPHA)
+                                .dstColorBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+                                .colorBlendOp(org.lwjgl.vulkan.VK10.VK_BLEND_OP_ADD)
+                                .srcAlphaBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_ONE)
+                                .dstAlphaBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_ZERO)
+                                .alphaBlendOp(org.lwjgl.vulkan.VK10.VK_BLEND_OP_ADD)
                                 .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
                                         | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
                 VkPipelineColorBlendStateCreateInfo colorBlend = VkPipelineColorBlendStateCreateInfo.calloc(stack)
@@ -1526,11 +1540,13 @@ public final class VulkanRenderer implements Renderer {
                         .inputRate(org.lwjgl.vulkan.VK10.VK_VERTEX_INPUT_RATE_VERTEX);
                 // The shadow vertex stage consumes only location 0 (position); the extra
                 // attribute descriptions are ignored by the shader, which keeps one shared
-                // vertex buffer layout for every mesh-drawing pipeline.
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(3, stack);
+                // vertex buffer layout for every mesh-drawing pipeline. Descriptions must still
+                // match the buffer's real stride/offsets (A3: trailing alpha at 9*4 B).
+                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(4, stack);
                 attrs.get(0).binding(0).location(0).format(VK_FORMAT_R32G32B32_SFLOAT).offset(0);
                 attrs.get(1).binding(0).location(1).format(VK_FORMAT_R32G32B32_SFLOAT).offset(3 * Float.BYTES);
                 attrs.get(2).binding(0).location(2).format(VK_FORMAT_R32G32B32_SFLOAT).offset(6 * Float.BYTES);
+                attrs.get(3).binding(0).location(3).format(org.lwjgl.vulkan.VK12.VK_FORMAT_R32_SFLOAT).offset(9 * Float.BYTES);
                 VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
                         .pVertexBindingDescriptions(binding)

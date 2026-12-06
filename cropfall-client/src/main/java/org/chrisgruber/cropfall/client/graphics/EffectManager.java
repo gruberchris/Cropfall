@@ -200,10 +200,11 @@ public final class EffectManager {
                                  float r, float g, float b) {
         int base = cursor[0] / FarmMeshBuilder.VERTEX_FLOATS;
         int vc = cursor[0];
+        int vf = FarmMeshBuilder.VERTEX_FLOATS;
         putV(v, vc, x0, y0, z0, r, g, b, nx, ny, nz);
-        putV(v, vc + 9, x1, y1, z1, r, g, b, nx, ny, nz);
-        putV(v, vc + 18, x2, y2, z2, r, g, b, nx, ny, nz);
-        putV(v, vc + 27, x3, y3, z3, r, g, b, nx, ny, nz);
+        putV(v, vc + vf, x1, y1, z1, r, g, b, nx, ny, nz);
+        putV(v, vc + 2 * vf, x2, y2, z2, r, g, b, nx, ny, nz);
+        putV(v, vc + 3 * vf, x3, y3, z3, r, g, b, nx, ny, nz);
 
         int ic = cursor[1];
         idx[ic] = base;
@@ -213,14 +214,16 @@ public final class EffectManager {
         idx[ic + 4] = base + 1;
         idx[ic + 5] = base + 3;
 
-        cursor[0] += 36;
+        cursor[0] += 4 * vf;
         cursor[1] += 6;
     }
 
+    /** Single vertex write point for particles/badges: alpha is always 1.0 (opaque cubes). */
     private static void putV(float[] v, int o, float x, float y, float z,
                              float r, float g, float b, float nx, float ny, float nz) {
         v[o] = x; v[o + 1] = y; v[o + 2] = z;
         v[o + 3] = r; v[o + 4] = g; v[o + 5] = b;
         v[o + 6] = nx; v[o + 7] = ny; v[o + 8] = nz;
+        v[o + 9] = 1.0f;
     }
 }

@@ -16,7 +16,7 @@ class FarmMeshBuilderTest {
         farm.plant(0, 0, CropType.WHEAT, 0);
         var mesh = FarmMeshBuilder.build(farm, -1, -1, 0);
 
-        // Vertices must be multiples of 4 quads * 9 floats
+        // Vertices must be multiples of 4 vertices * VERTEX_FLOATS floats (pos+rgb+normal+alpha)
         assertEquals(0, mesh.vertices().length % (4 * FarmMeshBuilder.VERTEX_FLOATS));
         // Indices must be multiples of 6 (2 triangles per quad)
         assertEquals(0, mesh.indices().length % 6);
@@ -297,6 +297,25 @@ class FarmMeshBuilderTest {
             effects.spawnHarvest(i * 0.01f, i * 0.02f, 1, 1, nowMillis);
         }
         return effects;
+    }
+
+    /**
+     * A3 alpha-channel pin: scene geometry AND effect particles are opaque, so every vertex's
+     * trailing alpha lane must be exactly 1.0 — the pipelines blend by src-alpha now and any
+     * sub-1.0 write would make crops/soil/particles translucent.
+     */
+    @Test
+    void sceneAndEffectGeometryWritesOpaqueAlpha() {
+        FarmState farm = new FarmState(4, 4, 500);
+        farm.plow(0, 0);
+        farm.plant(0, 0, CropType.WHEAT, 0);
+        long now = 1_000L;
+        EffectManager effects = fullyActiveEffects(now);
+        var mesh = FarmMeshBuilder.build(farm, 0, 0, -1, -1, effects, null, now);
+        assertEquals(0, mesh.vertices().length % FarmMeshBuilder.VERTEX_FLOATS);
+        for (int i = 9; i < mesh.vertices().length; i += FarmMeshBuilder.VERTEX_FLOATS) {
+            assertEquals(1.0f, mesh.vertices()[i], "scene/effect vertex alpha must be opaque 1.0");
+        }
     }
 
     /**

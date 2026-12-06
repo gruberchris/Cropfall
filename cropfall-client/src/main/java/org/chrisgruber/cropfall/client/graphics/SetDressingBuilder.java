@@ -509,6 +509,7 @@ public final class SetDressingBuilder {
         cursor[1] += 6;
     }
 
+    /** Single vertex write point for dressing + emissive windows: alpha is always 1.0 (opaque). */
     private static void putVert(float[] v, int o,
                                 float x, float y, float z,
                                 float r, float g, float b,
@@ -522,5 +523,6 @@ public final class SetDressingBuilder {
         v[o + 6] = nx;
         v[o + 7] = ny;
         v[o + 8] = nz;
+        v[o + 9] = 1.0f;
     }
 }
