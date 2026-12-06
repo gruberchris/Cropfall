@@ -29,7 +29,7 @@
         <!-- Natives for active platform (add more classifiers at dist time).
              NOTE: lwjgl-vulkan ships NO natives on Linux/Windows (system loader);
              only macOS needs the natives-macos(-arm64) classifier (bundled MoltenVK),
-             added at dist time. -->
+             contributed by the macos-vulkan-natives profile below. -->
         <dependency><groupId>org.lwjgl</groupId><artifactId>lwjgl</artifactId><classifier>${lwjgl.natives}</classifier></dependency>
         <dependency><groupId>org.lwjgl</groupId><artifactId>lwjgl-glfw</artifactId><classifier>${lwjgl.natives}</classifier></dependency>
         <dependency><groupId>org.lwjgl</groupId><artifactId>lwjgl-shaderc</artifactId><classifier>${lwjgl.natives}</classifier></dependency>
@@ -38,6 +38,25 @@
         <dependency><groupId>org.lwjgl</groupId><artifactId>lwjgl-vma</artifactId><classifier>${lwjgl.natives}</classifier></dependency>
         <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
     </dependencies>
+    <!-- lwjgl-vulkan publishes natives only for macOS (a bundled MoltenVK build).
+         Without them LWJGL falls back to any libMoltenVK.dylib found on
+         -Djava.library.path (e.g. Homebrew's) and its SHA1 integrity check fails
+         with "Incompatible Java and native library versions detected". Scoped to a
+         macOS profile because no Linux/Windows natives artifact exists; the version
+         comes from the lwjgl BOM and the classifier from the root pom's OS profiles. -->
+    <profiles>
+        <profile>
+            <id>macos-vulkan-natives</id>
+            <activation><os><family>mac</family></os></activation>
+            <dependencies>
+                <dependency>
+                    <groupId>org.lwjgl</groupId>
+                    <artifactId>lwjgl-vulkan</artifactId>
+                    <classifier>${lwjgl.natives}</classifier>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
     <build>
         <plugins>
             <plugin>
