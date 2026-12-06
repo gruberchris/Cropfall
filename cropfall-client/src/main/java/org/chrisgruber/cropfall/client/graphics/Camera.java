@@ -92,13 +92,17 @@ public final class Camera {
 
     /**
      * Ray from mouse position. Returns {origin.xyz, dir.xyz}.
-     * Self-consistent with {@link #viewProjection(float)} (inverts the exact matrices used to render).
+     * mouseX/mouseY are framebuffer pixels with a top-left origin — the space HudBuilder lays out in
+     * and VulkanRenderer's viewport covers; on HiDPI displays convert GLFW's window-point cursor
+     * position first via {@link #cursorToPixels}. Self-consistent with {@link #viewProjection(float)}
+     * under this pipeline's Y-flipped NDC convention: the HUD ortho maps screen y=0 to NDC -1 and it
+     * renders at the top row, so NDC -1 is the image top and +1 the bottom — ndcY grows with mouseY.
      */
     public float[] pickRay(double mouseX, double mouseY, int fbW, int fbH) {
         float aspect = (float) fbW / Math.max(1, fbH);
         Matrix4f inv = viewProjection(aspect).invert();
         float ndcX = (float) (mouseX / fbW * 2.0 - 1.0);
-        float ndcY = (float) (1.0 - mouseY / fbH * 2.0);
+        float ndcY = (float) (mouseY / fbH * 2.0 - 1.0);
         Vector3f near = new Vector3f(ndcX, ndcY, 0.0f).mulProject(inv);
         Vector3f far = new Vector3f(ndcX, ndcY, 1.0f).mulProject(inv);
         Vector3f dir = far.sub(near).normalize();
@@ -111,5 +115,19 @@ public final class Camera {
         if (Math.abs(dy) < 1e-6f || dy > 0) return null;
         float t = -ray[1] / dy;
         return new float[]{ray[0] + ray[3] * t, ray[2] + ray[5] * t};
+    }
+
+    /**
+     * Converts a cursor position from GLFW screen coordinates (window points, top-left origin — what
+     * glfwGetCursorPos reports) into framebuffer pixels: the space HudBuilder lays out in and
+     * {@link #pickRay} expects. The two differ by the display content scale — on a Retina panel the
+     * framebuffer is 2x the window size — so feeding raw point coordinates against pixel dimensions
+     * halves every coordinate and picks land far from the cursor, with an offset that grows toward
+     * the edges (the "clicks feel random" bug). Identity when the window size is unavailable or
+     * non-positive (minimized window), where no click can occur anyway.
+     */
+    public static double[] cursorToPixels(double mx, double my, int winW, int winH, int fbW, int fbH) {
+        if (winW <= 0 || winH <= 0) return new double[]{mx, my};
+        return new double[]{mx * ((double) fbW / winW), my * ((double) fbH / winH)};
     }
 }

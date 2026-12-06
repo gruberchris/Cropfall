@@ -29,6 +29,7 @@ import static org.lwjgl.glfw.GLFW.glfwCreateWindow;
 import static org.lwjgl.glfw.GLFW.glfwDestroyWindow;
 import static org.lwjgl.glfw.GLFW.glfwGetCursorPos;
 import static org.lwjgl.glfw.GLFW.glfwGetFramebufferSize;
+import static org.lwjgl.glfw.GLFW.glfwGetWindowSize;
 import static org.lwjgl.glfw.GLFW.glfwInit;
 import static org.lwjgl.glfw.GLFW.glfwPollEvents;
 import static org.lwjgl.glfw.GLFW.glfwSetCursorPosCallback;
@@ -257,6 +258,8 @@ public final class FarmGame {
     private void pickAtCursor(boolean applyTool) {
         int fbW;
         int fbH;
+        int winW;
+        int winH;
         double mx;
         double my;
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -265,12 +268,25 @@ public final class FarmGame {
             glfwGetFramebufferSize(window, w, h);
             fbW = w.get(0);
             fbH = h.get(0);
+            IntBuffer ww = stack.mallocInt(1);
+            IntBuffer wh = stack.mallocInt(1);
+            glfwGetWindowSize(window, ww, wh);
+            winW = ww.get(0);
+            winH = wh.get(0);
             DoubleBuffer x = stack.mallocDouble(1);
             DoubleBuffer y = stack.mallocDouble(1);
             glfwGetCursorPos(window, x, y);
             mx = x.get(0);
             my = y.get(0);
         }
+
+        // GLFW reports the cursor in window screen coordinates (points), but pickRay and the HUD hit
+        // tests work in framebuffer pixels — on HiDPI displays those differ by the content scale
+        // (2x on Retina), so raw coordinates would land every click far from the cursor. Convert once
+        // here; all consumers below must use pixel space.
+        double[] pix = Camera.cursorToPixels(mx, my, winW, winH, fbW, fbH);
+        mx = pix[0];
+        my = pix[1];
 
         // Market sell panel is modal: while open, every click is consumed by it (a row sells,
         // the title/padding does nothing, and a click outside dismisses without touching the world).
