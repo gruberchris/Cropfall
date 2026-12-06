@@ -22,6 +22,12 @@ public final class Plot {
     public boolean watered;
     public long readyAtMillis;
     public long witherAtMillis;
+    /**
+     * True when fertilizer has been applied to this plot's current crop (save v3).
+     * Fertilized crops yield {@link CropQuality#HIGH} produce when harvested.
+     * Reset to false on harvest or wither-clear. Not persisted in save v1/v2.
+     */
+    public boolean fertilized = false;
 
     public Plot(int x, int z) {
         this.x = x;

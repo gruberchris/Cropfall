@@ -15,8 +15,9 @@ public final class FarmState {
      * Save schema version. v1: legacy shape (boolean watered flag, no moisture/inventory).
      * v2: persists per-plot moisture and the produce inventory; v1 files are migrated on load
      * (watered -> saturated/dry soil, empty inventory). See {@code SaveData.toFarmState}.
+     * v3: adds per-plot fertilized flag, quality-aware inventory entries, and fertilizer bag count.
      */
-    public static final int SAVE_VERSION = 2;
+    public static final int SAVE_VERSION = 3;
     public static final long WITHER_GRACE_SECONDS = 300;
 
     /** Hard cap per axis: the constructor rejects larger farms and {@link #expand()} stops here. */
@@ -42,6 +43,9 @@ public final class FarmState {
     /** Growth speed multiplier on saturated soil: nominal growTimeSeconds pace. */
     public static final float GROWTH_SCALE_WET = 1.0f;
 
+    /** Fertilizer cost in coins (applied to a GROWING plot to boost final quality). */
+    public static final long FERTILIZER_COST = 15;
+
     /**
      * Current farm extent. NOT final: {@link #expand()} grows the farm by one ring on every side
      * (up to {@link #MAX_FARM_SIZE}) and reallocates {@link #plots}. Readers must not cache these
@@ -61,6 +65,11 @@ public final class FarmState {
     public int level = 1;
     /** Harvest produce lives here until sold. Persisted in save v2 (see {@code SaveData}). */
     public final Inventory inventory = new Inventory();
+    /**
+     * Fertilizer bags held by the player. Each bag upgrades one GROWING plot's crop quality
+     * by one tier when applied via {@link #fertilize(int, int)}. Persisted in save v3.
+     */
+    public long fertilizerBags = 0;
     /**
      * Monotonic counter bumped by every state-changing sim action (plow/plant/water/harvest/
      * sell/expand, plus tick-driven ripen/wither and moisture-mirror transitions). Not serialized.
@@ -206,23 +215,57 @@ public final class FarmState {
     }
 
     /**
+     * Apply fertilizer to a GROWING plot. Consumes one fertilizer bag from inventory and marks
+     * the plot as fertilized (persisted in save v3). Fertilized crops yield higher quality produce
+     * when harvested (see {@link CropQuality}).
+     * 
+     * <p>Fails cleanly (returns false, no mutation) when:
+     * <ul>
+     *   <li>The plot is not GROWING</li>
+     *   <li>The player has no fertilizer bags ({@link #fertilizerBags} == 0)</li>
+     * </ul>
+     * 
+     * @param x plot X coordinate
+     * @param z plot Z coordinate
+     * @return true if fertilizer was applied successfully
+     */
+    public boolean fertilize(int x, int z) {
+        Plot p = plot(x, z);
+        if (p.state != PlotState.GROWING) return false;
+        if (fertilizerBags <= 0) return false;
+        if (p.fertilized) return false; // already fertilized
+        
+        fertilizerBags--;
+        p.fertilized = true;
+        version++;
+        return true;
+    }
+
+    /**
      * Harvest a READY plot into the inventory, or clear a WITHERED one.
      * Returns units harvested: 1 for a ready crop, 0 otherwise (including withered clears).
      * NOTE: harvest no longer converts yield directly to coins; sell produce via {@link #sell}.
      * Both outcomes return the plot to PLOWED and reset soil moisture to exactly 0 (with the
      * legacy mirror cleared alongside): residual moisture from the finished crop must not
      * survive onto freshly tilled soil, or a save v2 round-trip would reload it "wet".
+     * 
+     * <p>Fertilized crops yield {@link CropQuality#HIGH} quality produce (worth more when sold);
+     * unfertilized crops yield {@link CropQuality#NORMAL}. Quality is persisted per inventory entry.
      */
     public long harvest(int x, int z, long nowMillis) {
         Plot p = plot(x, z);
         if (p.state == PlotState.READY && p.crop != null) {
-            inventory.add(p.crop, 1);
-            xp = saturatingAdd(xp, p.crop.xpReward);
+            CropQuality quality = p.fertilized ? CropQuality.HIGH : CropQuality.NORMAL;
+            inventory.add(p.crop, quality, 1);
+            // Apply quality XP multiplier: NORMAL=1.0x, HIGH=1.25x.
+            long xpGain = Math.round(p.crop.xpReward * quality.xpMultiplier() / 100.0);
+            xp = saturatingAdd(xp, xpGain);
             updateLevel();
             p.state = PlotState.PLOWED;
             p.crop = null;
             p.moisture = 0f; // returned-to-tilled soil starts dry (save v2 persists moisture exactly)
             p.watered = false;
+            p.fertilized = false; // reset for next crop
             version++;
             return 1;
         }
@@ -232,6 +275,7 @@ public final class FarmState {
             p.crop = null;
             p.moisture = 0f; // same reset as the READY branch: cleared soil reloads dry
             p.watered = false;
+            p.fertilized = false;
             version++;
         }
         return 0;
@@ -243,12 +287,26 @@ public final class FarmState {
      * up for whole-stack sales. Fails cleanly: returns 0 and changes nothing when the player owns
      * fewer units, or on non-positive units / negative price. Coins use the same saturating-add
      * guard as elsewhere. Returns coins earned.
+     * 
+     * <p>Quality-aware selling: when the inventory holds both NORMAL and HIGH quality produce,
+     * this sells HIGH first (more valuable). The {@code pricePerUnit} is the base market price;
+     * actual payout scales by {@link CropQuality#priceMultiplier()}.
      */
     public long sell(CropType crop, long units, long pricePerUnit) {
         if (units <= 0 || pricePerUnit < 0) return 0;
-        if (!inventory.remove(crop, units)) return 0;
-        // Guard against overflow before the saturating add.
-        long gross = pricePerUnit > Long.MAX_VALUE / units ? Long.MAX_VALUE : units * pricePerUnit;
+        
+        // Calculate how many of each quality we'll sell (HIGH first).
+        long highHeld = inventory.count(crop, CropQuality.HIGH);
+        long fromHigh = Math.min(units, highHeld);
+        long fromNormal = units - fromHigh;
+        
+        if (!inventory.remove(crop, units)) return 0; // not enough total
+        
+        // Calculate gross: HIGH quality earns more per unit.
+        long highGross = CropQuality.HIGH.applyToPrice(pricePerUnit) * fromHigh;
+        long normalGross = pricePerUnit * fromNormal;
+        long gross = saturatingAdd(highGross, normalGross);
+        
         coins = saturatingAdd(coins, gross);
         version++;
         return gross;
@@ -257,7 +315,8 @@ public final class FarmState {
     /**
      * Sell every unit held of {@code crop} at its current market price ({@link Market#price},
      * default seed). Convenience wrapper over {@link #sell}: returns coins earned, or 0 when the
-     * barn holds none (no inventory change, no version bump).
+     * barn holds none (no inventory change, no version bump). Quality-scaled: HIGH quality produce
+     * earns {@link CropQuality#priceMultiplier()} times the base market price.
      */
     public long sellHeld(CropType crop, long timeMillis) {
         return sell(crop, inventory.count(crop), Market.price(crop, timeMillis));
@@ -267,6 +326,7 @@ public final class FarmState {
      * Sell every unit of every crop held at current market prices, in CropType ordinal order.
      * Returns total coins earned; 0 when the barn is empty (nothing mutates). Each crop is priced
      * independently at {@code timeMillis}, so one call is deterministic for a given (barn, time).
+     * Quality-scaled: HIGH quality produce earns more per unit than NORMAL.
      */
     public long sellEverything(long timeMillis) {
         long total = 0;
@@ -278,21 +338,29 @@ public final class FarmState {
 
     /**
      * Advance moisture decay, growth-rate scaling and state transitions. Safe to call at 20 Hz.
-     *
+     * 
+     * <p><b>Weather effects</b> (see {@link Weather}):
+     * <ul>
+     *   <li><b>RAIN</b>: GROWING plots' moisture is topped to max every tick; growth speed gets a 
+     *       +25% bonus on top of moisture-based scaling.</li>
+     *   <li><b>DROUGHT</b>: Moisture decays 2x faster than normal.</li>
+     *   <li><b>STORM</b>: READY crops have a 10% chance per second of withering (checked each tick).</li>
+     * </ul>
+     * 
      * <p>Mechanics per GROWING plot per tick interval [max(lastTick, plantedAt), now]:
      * <ol>
      *   <li>State transitions are checked FIRST against the current (already debt-adjusted)
      *       timestamps. A crop whose ready time has passed ripens before this interval's
      *       decay/debt is applied — this keeps exact-boundary ticks deterministic and the
      *       wither-grace rules bit-for-bit intact.</li>
-     *   <li>Moisture decays linearly (clamped to 0) while GROWING only.</li>
+     *   <li>Moisture decays linearly (clamped to 0) while GROWING only, scaled by weather.</li>
      *   <li>Growth speed scales linearly with post-decay moisture between
-     *       {@link #GROWTH_SCALE_DRY} and {@link #GROWTH_SCALE_WET}. Time lost versus nominal
-     *       pace is added as "debt" to readyAtMillis/witherAtMillis (equally, so the grace
-     *       window stays relative to actual ripening). Wet soil at fine tick granularity
+     *       {@link #GROWTH_SCALE_DRY} and {@link #GROWTH_SCALE_WET}, plus weather bonus. Time lost 
+     *       versus nominal pace is added as "debt" to readyAtMillis/witherAtMillis (equally, so the 
+     *       grace window stays relative to actual ripening). Wet soil at fine tick granularity
      *       accrues ~0 debt, i.e. nominal growTimeSeconds; dry soil takes ~4x longer.</li>
      * </ol>
-     *
+     * 
      * <p>Approximation notes (documented choices):
      * <ul>
      *   <li>A crop that would ripen mid-interval ripens at the next boundary check — bounded
@@ -307,6 +375,8 @@ public final class FarmState {
      * </ul>
      */
     public void tick(long nowMillis) {
+        Weather.State weather = Weather.state(nowMillis);
+        
         for (int x = 0; x < width; x++) {
             for (int z = 0; z < depth; z++) {
                 Plot p = plots[x][z];
@@ -314,6 +384,26 @@ public final class FarmState {
                     p.state = PlotState.READY;
                     version++;
                 }
+                
+                // Storm wither risk: READY crops have a chance to wither early during storms.
+                if (weather == Weather.State.STORM && p.state == PlotState.READY) {
+                    // 10% chance per second of exposure; tick is ~50ms, so scale by dt.
+                    long dt = nowMillis - Math.max(lastTickMillis, p.plantedAtMillis);
+                    if (dt > 0) {
+                        float witherChance = Weather.STORM_WITHER_CHANCE_PER_SECOND * (dt / 1000.0f);
+                        // Deterministic pseudo-random based on plot position and time.
+                        long hash = (x * 73856093L) ^ (z * 19349663L) ^ nowMillis;
+                        hash = (hash >>> 16) ^ hash;
+                        hash *= 0x45d9f3bL;
+                        hash = (hash >>> 16) ^ hash;
+                        float roll = (hash & 0x7fffffff) / (float) 0x7fffffff;
+                        if (roll < witherChance) {
+                            p.state = PlotState.WITHERED;
+                            version++;
+                        }
+                    }
+                }
+                
                 if (p.state == PlotState.READY && nowMillis >= p.witherAtMillis) {
                     p.state = PlotState.WITHERED;
                     version++;
@@ -324,15 +414,29 @@ public final class FarmState {
                 long dt = nowMillis - Math.max(lastTickMillis, p.plantedAtMillis);
                 if (dt <= 0) continue;
 
-                float m = p.moisture - MOISTURE_DECAY_PER_MILLI * dt;
+                // Weather: RAIN tops moisture to max every tick.
+                float m;
+                if (weather == Weather.State.RAIN) {
+                    m = MOISTURE_MAX; // free watering
+                } else {
+                    // DROUGHT doubles decay rate.
+                    float decayMult = (weather == Weather.State.DROUGHT) 
+                            ? Weather.DROUGHT_DECAY_MULTIPLIER : 1.0f;
+                    m = p.moisture - MOISTURE_DECAY_PER_MILLI * dt * decayMult;
+                }
+                
                 if (m < MOISTURE_EPSILON) m = 0f; // snap out of float dust
                 boolean wasWet = p.watered;
                 p.moisture = m;
                 p.watered = m > 0f; // legacy mirror for client/server rendering
                 if (wasWet != p.watered) version++;
 
+                // Growth speed: moisture-based scaling + weather bonus.
                 float scale = GROWTH_SCALE_DRY + (GROWTH_SCALE_WET - GROWTH_SCALE_DRY) * (m / MOISTURE_MAX);
-                long debt = (long) (dt * (1f - scale)); // >= 0 since scale <= GROWTH_SCALE_WET
+                if (weather == Weather.State.RAIN) {
+                    scale *= Weather.RAIN_GROWTH_BONUS; // +25% during rain
+                }
+                long debt = (long) (dt * (1f - scale)); // >= 0 since scale <= GROWTH_SCALE_WET (or rain bonus)
                 if (debt > 0) {
                     p.readyAtMillis += debt;
                     p.witherAtMillis += debt; // keep grace relative to actual ripening
