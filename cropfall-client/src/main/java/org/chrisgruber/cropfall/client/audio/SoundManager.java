@@ -19,6 +19,11 @@ import org.slf4j.LoggerFactory;
  * A missing/broken audio device must NEVER prevent the game from starting: every failure
  * path logs a warning and degrades to silent no-ops (Equilinox lesson). {@link #cleanup()}
  * is safe to call at any time, including twice or when init failed.
+ * <p>
+ * B4 adds an ambience layer on top: a seamless looping wind bed plus scheduled bird chirps,
+ * cricket trills and pentatonic plucked notes (day major / night minor), crossfaded by the
+ * in-game time of day via {@link AmbientScheduler}. The game loop calls
+ * {@link #updateAmbience(long)} once per frame; level-up fanfares duck the bed briefly.
  */
 public final class SoundManager {
     private static final Logger log = LoggerFactory.getLogger(SoundManager.class);
@@ -29,6 +34,12 @@ public final class SoundManager {
     /** Number of OpenAL sources available for concurrent playback. */
     private static final int SOURCE_POOL_SIZE = 8;
 
+    // ---- B4 ambience gains (folded with master volume + duck per play) ----
+    static final float WIND_GAIN = 0.10f;
+    static final float BIRD_GAIN = 0.22f;
+    static final float CRICKET_GAIN = 0.16f;
+    static final float MUSIC_GAIN = 0.30f;
+
     private long device = 0;
     private long context = 0;
     private final Map<SoundId, Integer> buffers = new EnumMap<>(SoundId.class);
@@ -36,6 +47,25 @@ public final class SoundManager {
     private int nextSource = 0;
     private float masterVolume = 1.0f;
     private boolean silent = true;
+
+    // ---- B4 ambience state (all render-thread; updateAmbience is the only mutator) ----
+    private int windBuffer = 0;
+    private final int[] birdBuffers = new int[3];
+    private final int[] cricketBuffers = new int[2];
+    private final int[] dayPlucks = new int[AmbientScheduler.DAY_DEGREES.length];
+    private final int[] nightPlucks = new int[AmbientScheduler.NIGHT_DEGREES.length];
+    private int windSource = 0; // dedicated looping source (0 = not created)
+    private boolean musicOn = true;
+    private boolean ambientOk = true; // cleared if the ambience path ever throws
+    /** Set by play(LEVEL_UP); stamped with a time in updateAmbience to start the duck. */
+    private boolean pendingDuck = false;
+    private long duckStartMillis = Long.MIN_VALUE / 4;
+    private final java.util.Random ambRnd = new java.util.Random(0xC0FFEEL);
+    private int musicDegree = 0;
+    private long nextMusicAtMillis = -1; // -1 = (re)schedule on the next update
+    private long nextBirdAtMillis = -1;
+    private long nextCricketAtMillis = -1;
+
 
     public void init() {
         try {
@@ -53,23 +83,23 @@ public final class SoundManager {
             ALC10.alcMakeContextCurrent(context);
             AL.createCapabilities(ALC.createCapabilities(device));
             for (SoundId id : SoundId.values()) {
-                ShortBuffer samples = SoundSynth.synthesize(id);
-                int buffer = AL10.alGenBuffers();
-                ShortBuffer direct = toDirect(samples);
-                try {
-                    AL10.alBufferData(buffer, AL10.AL_FORMAT_MONO16, direct, SoundSynth.RATE);
-                } finally {
-                    MemoryUtil.memFree(direct);
-                }
-                buffers.put(id, buffer);
+                buffers.put(id, uploadSamples(SoundSynth.synthesize(id)));
             }
+            synthesizeAmbient();
             for (int i = 0; i < sources.length; i++) {
                 int source = AL10.alGenSources();
                 AL10.alSourcef(source, AL10.AL_GAIN, masterVolume);
                 sources[i] = source;
             }
+            // Dedicated looping wind bed: never stolen by the SFX pool, gain follows master+duck.
+            windSource = AL10.alGenSources();
+            AL10.alSourcei(windSource, AL10.AL_BUFFER, windBuffer);
+            AL10.alSourcef(windSource, AL10.AL_LOOPING, AL10.AL_TRUE);
+            AL10.alSourcef(windSource, AL10.AL_GAIN, WIND_GAIN * masterVolume);
+            AL10.alSourcePlay(windSource);
             silent = false;
-            log.info("audio ready: {} sounds, {} pooled sources", buffers.size(), sources.length);
+            log.info("audio ready: {} sounds, {} pooled sources, ambience (wind/birds/crickets/music{})",
+                    buffers.size(), sources.length, musicOn ? "" : ", music off");
         } catch (Throwable t) {
             log.warn("audio init failed; running silent", t);
             closeQuietly();
@@ -103,6 +133,10 @@ public final class SoundManager {
             for (int source : sources) {
                 AL10.alSourcef(source, AL10.AL_GAIN, masterVolume);
             }
+            if (windSource != 0) {
+                // Duck is re-applied every frame by updateAmbience; this keeps mute instant.
+                AL10.alSourcef(windSource, AL10.AL_GAIN, WIND_GAIN * masterVolume);
+            }
         } catch (Throwable t) {
             log.warn("audio volume update failed", t);
         }
@@ -111,6 +145,9 @@ public final class SoundManager {
     /** Play a synthesized sound on a free pooled source; no-op when silent. */
     public void play(SoundId id) {
         if (silent || id == null) return;
+        // The level-up fanfare is long and celebratory: duck the ambience bed under it so the
+        // payoff lands. Shorter SFX are transient enough not to need ducking.
+        if (id == SoundId.LEVEL_UP) pendingDuck = true;
         Integer buffer = buffers.get(id);
         if (buffer == null) return;
         try {
@@ -125,6 +162,119 @@ public final class SoundManager {
             silent = true;
         }
     }
+
+    /** Toggle the ambient music bed (M key). Safe while silent. */
+    public void toggleMusic() {
+        musicOn = !musicOn;
+        nextMusicAtMillis = -1; // reschedule fresh when re-enabled
+        log.info("ambient music {}", musicOn ? "on" : "off");
+    }
+
+    /** True when the music bed is enabled (HUD/debug readout). */
+    public boolean isMusicOn() {
+        return musicOn;
+    }
+
+    /**
+     * Per-frame ambience update: crossfades bird/cricket activity with the in-game time of day,
+     * schedules one-shot chirps/trills and plucked notes from seeded bands, and applies the duck
+     * curve after fanfares. Call once per frame BEFORE render; never throws (ambience failures
+     * degrade to silence without touching the SFX path).
+     */
+    public void updateAmbience(long nowMillis) {
+        if (silent || !ambientOk) return;
+        try {
+            float t = (nowMillis % AmbientScheduler.DAY_CYCLE_MS) / (float) AmbientScheduler.DAY_CYCLE_MS;
+            boolean night = AmbientScheduler.isNight(t);
+
+            if (pendingDuck) {
+                duckStartMillis = nowMillis;
+                pendingDuck = false;
+            }
+            float duck = AmbientScheduler.duckGain(nowMillis - duckStartMillis);
+            AL10.alSourcef(windSource, AL10.AL_GAIN, WIND_GAIN * masterVolume * duck);
+
+            float birdW = AmbientScheduler.birdWeight(t);
+            float cricketW = AmbientScheduler.cricketWeight(t);
+
+            if (nextBirdAtMillis < 0) nextBirdAtMillis = nowMillis + 2500;
+            if (nowMillis >= nextBirdAtMillis) {
+                if (birdW > 0.15f) {
+                    playAmbient(birdBuffers[ambRnd.nextInt(birdBuffers.length)],
+                            BIRD_GAIN * birdW * duck, 0.92f + ambRnd.nextFloat() * 0.2f);
+                }
+                nextBirdAtMillis = nowMillis + 2500L + (long) (ambRnd.nextDouble() * 6500.0);
+            }
+
+            if (nextCricketAtMillis < 0) nextCricketAtMillis = nowMillis + 3500;
+            if (nowMillis >= nextCricketAtMillis) {
+                if (cricketW > 0.15f) {
+                    playAmbient(cricketBuffers[ambRnd.nextInt(cricketBuffers.length)],
+                            CRICKET_GAIN * cricketW * duck, 0.96f + ambRnd.nextFloat() * 0.08f);
+                }
+                nextCricketAtMillis = nowMillis + 3000L + (long) (ambRnd.nextDouble() * 6000.0);
+            }
+
+            if (musicOn) {
+                if (nextMusicAtMillis < 0) nextMusicAtMillis = nowMillis + 1200;
+                if (nowMillis >= nextMusicAtMillis) {
+                    AmbientScheduler.Note note = AmbientScheduler.nextNote(ambRnd, night, musicDegree);
+                    musicDegree = note.degree();
+                    int[] bank = night ? nightPlucks : dayPlucks;
+                    playAmbient(bank[Math.floorMod(note.degree(), bank.length)],
+                            MUSIC_GAIN * duck, 1.0f);
+                    nextMusicAtMillis = nowMillis + note.delayMs();
+                }
+            } else {
+                nextMusicAtMillis = -1;
+            }
+        } catch (Throwable t2) {
+            log.warn("ambience update failed; muting ambience only", t2);
+            ambientOk = false;
+        }
+    }
+
+    /** Synthesize the B4 buffer set: wind loop, chirp/trill variants, day/night pluck banks. */
+    private void synthesizeAmbient() {
+        windBuffer = uploadSamples(AmbientSynth.windLoop(101));
+        for (int i = 0; i < birdBuffers.length; i++) {
+            birdBuffers[i] = uploadSamples(AmbientSynth.birdChirp(200 + i * 17));
+        }
+        for (int i = 0; i < cricketBuffers.length; i++) {
+            cricketBuffers[i] = uploadSamples(AmbientSynth.cricketPulse(300 + i * 29));
+        }
+        // Pluck banks: one buffer per scale degree, longer ring for the low root.
+        for (int d = 0; d < dayPlucks.length; d++) {
+            dayPlucks[d] = uploadSamples(AmbientSynth.pluck(
+                    AmbientScheduler.noteHz(false, d), d == 0 ? 1400 : 950, 400 + d));
+            nightPlucks[d] = uploadSamples(AmbientSynth.pluck(
+                    AmbientScheduler.noteHz(true, d), d == 0 ? 1600 : 1100, 500 + d));
+        }
+    }
+
+    /** Upload heap samples to a fresh OpenAL buffer (direct-memory copy; see {@link #toDirect}). */
+    private int uploadSamples(ShortBuffer samples) {
+        int buffer = AL10.alGenBuffers();
+        ShortBuffer direct = toDirect(samples);
+        try {
+            AL10.alBufferData(buffer, AL10.AL_FORMAT_MONO16, direct, SoundSynth.RATE);
+        } finally {
+            MemoryUtil.memFree(direct);
+        }
+        return buffer;
+    }
+
+    /** One-shot ambience voice on the shared pool at an explicit gain/pitch. */
+    private void playAmbient(int buffer, float gain, float pitch) {
+        if (buffer == 0 || gain <= 0.001f) return;
+        int source = acquireSource();
+        AL10.alSourceStop(source);
+        AL10.alSourcei(source, AL10.AL_BUFFER, buffer);
+        AL10.alSourcef(source, AL10.AL_PITCH, pitch);
+        AL10.alSourcef(source, AL10.AL_GAIN, gain * masterVolume);
+        AL10.alSourcePlay(source);
+    }
+
 
     /** Prefer an idle source so overlapping sounds do not cut each other off. */
     private int acquireSource() {
@@ -147,13 +297,28 @@ public final class SoundManager {
                 for (int source : sources) {
                     AL10.alDeleteSources(source);
                 }
+                if (windSource != 0) {
+                    AL10.alSourceStop(windSource);
+                    AL10.alDeleteSources(windSource);
+                    windSource = 0;
+                }
                 for (Integer buffer : buffers.values()) {
                     AL10.alDeleteBuffers(buffer);
                 }
+                if (windBuffer != 0) AL10.alDeleteBuffers(windBuffer);
+                for (int b : birdBuffers) if (b != 0) AL10.alDeleteBuffers(b);
+                for (int b : cricketBuffers) if (b != 0) AL10.alDeleteBuffers(b);
+                for (int b : dayPlucks) if (b != 0) AL10.alDeleteBuffers(b);
+                for (int b : nightPlucks) if (b != 0) AL10.alDeleteBuffers(b);
             }
         } catch (Throwable ignored) {
         }
         buffers.clear();
+        windBuffer = 0;
+        java.util.Arrays.fill(birdBuffers, 0);
+        java.util.Arrays.fill(cricketBuffers, 0);
+        java.util.Arrays.fill(dayPlucks, 0);
+        java.util.Arrays.fill(nightPlucks, 0);
         closeQuietly();
     }
 

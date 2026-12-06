@@ -12,6 +12,7 @@ import static org.lwjgl.glfw.GLFW.GLFW_KEY_E;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_H;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_LEFT;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_M;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_MINUS;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_EQUAL;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_R;
@@ -74,7 +75,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Engine loop: GLFW input + fixed-step sim (20 Hz) + damped orbit camera + Vulkan render each frame.
  * Controls: 1-5 tools, C cycle crop, S sell panel, E expand farm, click select+apply, Tab cycle,
- * Space act, H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
+ * Space act, H harvest-all, M toggle ambient music, arrows orbit, +/- zoom, R reset cam, Esc quit.
  */
 public final class FarmGame {
     private static final Logger log = LoggerFactory.getLogger(FarmGame.class);
@@ -197,6 +198,7 @@ public final class FarmGame {
                     simChanged = true;
                 }
                 long nowMs = System.currentTimeMillis() + timeOffsetMs; // visual clock (see field)
+                sound.updateAmbience(nowMs); // B4: crossfade/schedule ambience for this frame's time
                 int fbW;
                 int fbH;
                 try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -270,6 +272,49 @@ public final class FarmGame {
         }
         lastCursorX = x;
         lastCursorY = y;
+        // A2.9 hover highlight: track the plot under the cursor while just moving the mouse
+        // (not orbiting, not clicking through the modal sell panel).
+        if (!dragging && !input.sellPanelOpen) {
+            int[] plot = plotUnderCursor();
+            input.hoverX = plot != null ? plot[0] : -1;
+            input.hoverZ = plot != null ? plot[1] : -1;
+        } else {
+            input.hoverX = -1;
+            input.hoverZ = -1;
+        }
+    }
+
+    /** Plot grid coords under the cursor, or null when the ray misses the farm. */
+    private int[] plotUnderCursor() {
+        int fbW;
+        int fbH;
+        int winW;
+        int winH;
+        double mx;
+        double my;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            IntBuffer w = stack.mallocInt(1);
+            IntBuffer h = stack.mallocInt(1);
+            glfwGetFramebufferSize(window, w, h);
+            fbW = w.get(0);
+            fbH = h.get(0);
+            IntBuffer ww = stack.mallocInt(1);
+            IntBuffer wh = stack.mallocInt(1);
+            glfwGetWindowSize(window, ww, wh);
+            winW = ww.get(0);
+            winH = wh.get(0);
+            DoubleBuffer x = stack.mallocDouble(1);
+            DoubleBuffer y = stack.mallocDouble(1);
+            glfwGetCursorPos(window, x, y);
+            mx = x.get(0);
+            my = y.get(0);
+        }
+        // Same HiDPI conversion as pickAtCursor: GLFW points -> framebuffer pixels.
+        double[] pix = Camera.cursorToPixels(mx, my, winW, winH, fbW, fbH);
+        float[] ray = camera.pickRay(pix[0], pix[1], fbW, fbH);
+        float[] ground = Camera.intersectGround(ray);
+        if (ground == null) return null;
+        return FarmMeshBuilder.worldToPlot(farm, ground[0], ground[1]);
     }
 
     private void onMouse(long win, int button, int action, int mods) {
@@ -394,6 +439,7 @@ public final class FarmGame {
                 if (input.hasSelection) applyTool(input.selX, input.selZ);
             }
             case GLFW_KEY_H -> harvestAll(now);
+            case GLFW_KEY_M -> sound.toggleMusic();
             case GLFW_KEY_LEFT -> camera.orbit(-6, 0);
             case GLFW_KEY_RIGHT -> camera.orbit(6, 0);
             case GLFW_KEY_UP -> camera.orbit(0, 4);

@@ -268,10 +268,11 @@ class FarmMeshBuilderTest {
             assertTrue(i >= 0 && i <= maxVert, "Index " + i + " out of range");
         }
 
-        // Furrows add geometry: per tilled plot 3 ridge quads, plus the selection ring's 4 quads.
-        // Total = skirt(1) + grounds(64) + furrows(192) + ring(4).
+        // Furrows add geometry: per tilled plot 3 ridge quads, plus the selection ring's 4 quads,
+        // plus the pond's animated water stripes (WATER_QUADS, emitted every frame).
+        // Total = skirt(1) + grounds(64) + furrows(192) + ring(4) + water(3).
         int plowedQuads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
-        assertEquals(1 + 64 + 64 * 3 + 4, plowedQuads);
+        assertEquals(1 + 64 + 64 * 3 + 4 + FarmMeshBuilder.WATER_QUADS, plowedQuads);
 
         // Stress the budget: a full farm of ready wheat (heaviest crop geometry) must not overflow
         FarmState big = new FarmState(20, 20, 10_000_000);
@@ -362,5 +363,145 @@ class FarmMeshBuilderTest {
                 "vertex buffer " + VulkanRenderer.VERTEX_BUFFER_SIZE + " < worst case " + worstCaseVerts);
         assertTrue(VulkanRenderer.INDEX_BUFFER_SIZE >= worstCaseIdx,
                 "index buffer " + VulkanRenderer.INDEX_BUFFER_SIZE + " < worst case " + worstCaseIdx);
+    }
+
+    // ---- A2.9 hover highlight ----
+
+    @Test
+    void hoverRingAddsFourQuadsOnlyOnHoveredNonSelectedPlot() {
+        FarmState farm = new FarmState(4, 4, 500);
+        long t = 700L;
+        int base = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, t));
+
+        // Hovering any plot adds exactly the ring's 4 quads.
+        int hovered = quads(FarmMeshBuilder.build(farm, -1, -1, 2, 2, null, null, t));
+        assertEquals(base + 4, hovered);
+
+        // Hovering the SELECTED plot adds nothing: the selection pulse owns that plot.
+        int selOnly = quads(FarmMeshBuilder.build(farm, 1, 1, -1, -1, null, null, t));
+        int selAndHover = quads(FarmMeshBuilder.build(farm, 1, 1, 1, 1, null, null, t));
+        assertEquals(selOnly, selAndHover);
+
+        // Out-of-range hover coordinates are inert.
+        assertEquals(base, quads(FarmMeshBuilder.build(farm, -1, -1, 99, 99, null, null, t)));
+    }
+
+    // ---- A2.10 moisture pip + sparkles ----
+
+    @Test
+    void moisturePipAndSparklesTrackMoistureOnGrowingCrops() {
+        FarmState farm = new FarmState(2, 2, 500);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        long t = 1_000L; // well inside GROWING (wheat takes 60 s)
+
+        farm.plot(0, 0).moisture = 0f;
+        int dry = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, t));
+
+        // Damp soil (below the sparkle threshold): border + fill pip only.
+        farm.plot(0, 0).moisture = FarmMeshBuilder.SPARKLE_MIN_MOISTURE - 1f;
+        int damp = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, t));
+        assertEquals(dry + 2, damp);
+
+        // Saturated soil: pip + two twinkling glints.
+        farm.plot(0, 0).moisture = FarmState.MOISTURE_MAX;
+        int wet = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, t));
+        assertEquals(damp + 2, wet);
+
+        // Pip color/width helpers: dry tan -> wet blue, width grows with moisture.
+        float[] dryC = FarmMeshBuilder.moisturePipColor(0f);
+        float[] wetC = FarmMeshBuilder.moisturePipColor(1f);
+        assertTrue(dryC[0] > wetC[0], "dry pip should be warmer (more red) than wet");
+        assertTrue(wetC[2] > dryC[2], "wet pip should be bluer than dry");
+        assertTrue(FarmMeshBuilder.moisturePipWidth(1f) > FarmMeshBuilder.moisturePipWidth(0f));
+    }
+
+    // ---- A2.8 pops and ghosts in the mesh ----
+
+    @Test
+    void plantPopScalesGeometryWithoutChangingQuadCount() {
+        FarmState farm = new FarmState(2, 2, 500);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+
+        // Inside the plant-pop window vs. well outside it: same crop, same quad count.
+        int popping = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, 150L));
+        int settled = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null,
+                CropAnim.PLANT_POP_MS + 5_000L)); // still GROWING (wheat: 60 s), pop long over
+        assertEquals(settled, popping);
+
+        // The pop transform actually moves vertices: compare a crop vertex's height.
+        var popMesh = FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, 150L);
+        var flatMesh = FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null,
+                CropAnim.PLANT_POP_MS + 5_000L);
+        assertNotEquals(maxAbsY(popMesh), maxAbsY(flatMesh), 1e-4f,
+                "popped crop geometry should differ from settled geometry");
+    }
+
+    @Test
+    void ghostEchoesAddExactlyTheRipeCropQuads() {
+        FarmState farm = new FarmState(2, 2, 500);
+        // Baseline: untouched plots (grounds only) — everything else in a build is constant.
+        int baseline = quads(FarmMeshBuilder.build(new FarmState(2, 2, 500), -1, -1, -1, -1, null, null, 0L));
+
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        long readyAt = farm.plot(0, 0).readyAtMillis;
+        farm.tick(readyAt + 100);
+
+        // Ripe crop geometry size: the ripe build adds this plot's ground (already in baseline)
+        // plus the full crop; READY has no furrows/pips.
+        int ripeQuads = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, readyAt + 100));
+        int cropQuads = ripeQuads - baseline;
+        assertTrue(cropQuads > 0);
+
+        farm.harvest(0, 0, readyAt + 200); // READY -> PLOWED (crop cleared by the sim)
+        long t = readyAt + 250;
+        int noGhost = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null, null, t));
+
+        var ghost = new CropAnim.Ghost(FarmMeshBuilder.centerX(farm, 0),
+                FarmMeshBuilder.centerZ(farm, 0), CropType.WHEAT, readyAt + 200);
+        int withGhost = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null,
+                java.util.List.of(ghost), t));
+        assertEquals(noGhost + cropQuads, withGhost, "a live ghost echoes the full ripe geometry");
+
+        // Expired ghost: back to the no-ghost mesh.
+        int expired = quads(FarmMeshBuilder.build(farm, -1, -1, -1, -1, null,
+                java.util.List.of(ghost), t + CropAnim.GHOST_MS + 1));
+        assertEquals(noGhost, expired);
+    }
+
+    @Test
+    void cropPopScaleDerivesFromPersistedTimestamps() {
+        FarmState farm = new FarmState(2, 2, 500);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 1_000L));
+
+        // GROWING: plant pop window keyed off plantedAtMillis.
+        assertNotNull(FarmMeshBuilder.cropPopScale(farm.plot(0, 0), 1_000L + 100L));
+        assertNull(FarmMeshBuilder.cropPopScale(farm.plot(0, 0), 1_000L + CropAnim.PLANT_POP_MS + 1L));
+
+        // READY: ripen pop window keyed off readyAtMillis.
+        long readyAt = farm.plot(0, 0).readyAtMillis;
+        farm.tick(readyAt + 50);
+        assertNotNull(FarmMeshBuilder.cropPopScale(farm.plot(0, 0), readyAt + 100L));
+        assertNull(FarmMeshBuilder.cropPopScale(farm.plot(0, 0), readyAt + CropAnim.RIPEN_POP_MS + 1L));
+
+        // PLOWED (no crop): never pops.
+        FarmState bare = new FarmState(2, 2, 500);
+        assertNull(FarmMeshBuilder.cropPopScale(bare.plot(0, 0), 0L));
+    }
+
+    private static int quads(FarmMeshBuilder.MeshData m) {
+        return m.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+    }
+
+    /** Largest absolute Y across all vertices — a sensitive fingerprint of crop scaling. */
+    private static float maxAbsY(FarmMeshBuilder.MeshData m) {
+        float max = 0;
+        for (int i = 1; i < m.vertices().length; i += FarmMeshBuilder.VERTEX_FLOATS) {
+            max = Math.max(max, Math.abs(m.vertices()[i]));
+        }
+        return max;
     }
 }
