@@ -10,6 +10,7 @@ import static org.lwjgl.glfw.GLFW.GLFW_KEY_C;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_DOWN;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_E;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_F;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_H;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_LEFT;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_M;
@@ -368,6 +369,7 @@ public final class FarmGame {
                 case DEAD_ZONE -> { }
                 case SELL_CROP -> sellCropAtMarket(click.crop());
                 case SELL_ALL -> sellEverythingAtMarket();
+                case BUY_FERTILIZER -> buyFertilizerAtMarket();
             }
             updateTitle();
             return;
@@ -439,6 +441,7 @@ public final class FarmGame {
                 if (input.hasSelection) applyTool(input.selX, input.selZ);
             }
             case GLFW_KEY_H -> harvestAll(now);
+            case GLFW_KEY_F -> fertilizeSelected();
             case GLFW_KEY_M -> sound.toggleMusic();
             case GLFW_KEY_LEFT -> camera.orbit(-6, 0);
             case GLFW_KEY_RIGHT -> camera.orbit(6, 0);
@@ -586,6 +589,41 @@ public final class FarmGame {
         if (earned > 0) {
             sound.play(SoundId.SELL);
             log.info("sold entire barn at market prices: +{} coins", earned);
+        } else {
+            sound.play(SoundId.DENIED);
+        }
+    }
+
+    /**
+     * Buys one fertilizer bag from the market panel's buy row. The SELL chime doubles as the
+     * transaction sound (coins change hands either direction); DENIED with a logged reason when
+     * short on coins, mirroring {@link #expandFarm}'s refusal pattern.
+     */
+    private void buyFertilizerAtMarket() {
+        if (farm.buyFertilizerBag()) {
+            sound.play(SoundId.SELL);
+            log.info("bought fertilizer bag for {} coins: {} held",
+                    FarmState.FERTILIZER_BAG_PRICE, farm.fertilizerBags);
+        } else {
+            sound.play(SoundId.DENIED);
+            log.info("fertilizer purchase refused: costs {} coins, have {}",
+                    FarmState.FERTILIZER_BAG_PRICE, farm.coins);
+        }
+    }
+
+    /**
+     * Applies fertilizer to the selected plot with [F]: consumes a bag, marks the crop for HIGH
+     * quality yield. No selection is a silent no-op (same contract as SPACE); anything fertilize()
+     * refuses — not GROWING, already fertilized, no bags — gets the DENIED cue. Success feedback:
+     * the FERTILIZE chime plus the inspector's FERT tag / bag-count drop on the next frame.
+     */
+    private void fertilizeSelected() {
+        if (!input.hasSelection) return;
+        boolean applied = farm.fertilize(input.selX, input.selZ);
+        if (applied) {
+            sound.play(SoundId.FERTILIZE);
+            log.info("fertilized plot [{},{}]: {} bags left",
+                    input.selX, input.selZ, farm.fertilizerBags);
         } else {
             sound.play(SoundId.DENIED);
         }

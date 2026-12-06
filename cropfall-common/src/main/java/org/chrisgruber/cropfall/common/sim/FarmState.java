@@ -43,8 +43,13 @@ public final class FarmState {
     /** Growth speed multiplier on saturated soil: nominal growTimeSeconds pace. */
     public static final float GROWTH_SCALE_WET = 1.0f;
 
-    /** Fertilizer cost in coins (applied to a GROWING plot to boost final quality). */
-    public static final long FERTILIZER_COST = 15;
+    /**
+     * Coins charged per fertilizer bag purchased via {@link #buyFertilizerBag()}. Calibration:
+     * a bag upgrades one harvest to {@link CropQuality#HIGH} (+50% sell price), so it always pays
+     * for itself on pumpkin (base yield 150) within a single application, while wheat (yield 25)
+     * needs a few cycles — an investment decision, not a no-brainer.
+     */
+    public static final long FERTILIZER_BAG_PRICE = 40;
 
     /**
      * Current farm extent. NOT final: {@link #expand()} grows the farm by one ring on every side
@@ -242,6 +247,21 @@ public final class FarmState {
     }
 
     /**
+     * Buy one fertilizer bag for {@link #FERTILIZER_BAG_PRICE} coins. Fails cleanly (returns
+     * false, no mutation) when coins are insufficient — the acquisition path for bags consumed
+     * by {@link #fertilize(int, int)}.
+     *
+     * @return true if a bag was purchased and deducted from coins
+     */
+    public boolean buyFertilizerBag() {
+        if (coins < FERTILIZER_BAG_PRICE) return false;
+        coins -= FERTILIZER_BAG_PRICE;
+        fertilizerBags++;
+        version++;
+        return true;
+    }
+
+    /**
      * Harvest a READY plot into the inventory, or clear a WITHERED one.
      * Returns units harvested: 1 for a ready crop, 0 otherwise (including withered clears).
      * NOTE: harvest no longer converts yield directly to coins; sell produce via {@link #sell}.
@@ -295,21 +315,44 @@ public final class FarmState {
     public long sell(CropType crop, long units, long pricePerUnit) {
         if (units <= 0 || pricePerUnit < 0) return 0;
         
-        // Calculate how many of each quality we'll sell (HIGH first).
+        // Calculate how many of each quality we'll sell (HIGH first). Must happen BEFORE the
+        // removal below: after remove() the inventory only holds what is LEFT.
         long highHeld = inventory.count(crop, CropQuality.HIGH);
         long fromHigh = Math.min(units, highHeld);
-        long fromNormal = units - fromHigh;
         
         if (!inventory.remove(crop, units)) return 0; // not enough total
         
-        // Calculate gross: HIGH quality earns more per unit.
-        long highGross = CropQuality.HIGH.applyToPrice(pricePerUnit) * fromHigh;
-        long normalGross = pricePerUnit * fromNormal;
-        long gross = saturatingAdd(highGross, normalGross);
+        long gross = grossFor(fromHigh, units - fromHigh, pricePerUnit);
         
         coins = saturatingAdd(coins, gross);
         version++;
         return gross;
+    }
+
+    /**
+     * Coins earned by selling {@code fromHigh} HIGH-quality and {@code fromNormal} NORMAL-quality
+     * units at the given base market price. Shared by {@link #sell} and {@link #quoteSellHeld} so
+     * a HUD preview can never drift from the actual payout.
+     */
+    private static long grossFor(long fromHigh, long fromNormal, long pricePerUnit) {
+        long highGross = CropQuality.HIGH.applyToPrice(pricePerUnit) * fromHigh;
+        long normalGross = pricePerUnit * fromNormal;
+        return saturatingAdd(highGross, normalGross);
+    }
+
+    /**
+     * Non-mutating preview of what {@link #sellHeld(CropType, long)} would pay right now for the
+     * whole held stack of {@code crop} at its current market price: 0 when the barn holds none.
+     * Mirrors sell()'s HIGH-first split exactly (same helper), so the number shown in the UI is
+     * bit-identical to the payout. Quality-aware: HIGH units earn
+     * {@link CropQuality#priceMultiplier()} times the base price.
+     */
+    public long quoteSellHeld(CropType crop, long timeMillis) {
+        long total = inventory.count(crop);
+        if (total == 0) return 0;
+        long highHeld = inventory.count(crop, CropQuality.HIGH);
+        long fromHigh = Math.min(total, highHeld);
+        return grossFor(fromHigh, total - fromHigh, Market.price(crop, timeMillis));
     }
 
     /**

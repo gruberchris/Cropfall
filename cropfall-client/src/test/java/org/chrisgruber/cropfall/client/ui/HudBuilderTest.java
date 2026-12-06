@@ -266,6 +266,12 @@ class HudBuilderTest {
         var sellAllClick = HudBuilder.hitTestSellPanel(midX, l.sellAllY() + 2, sw, sh, farm);
         assertEquals(HudBuilder.SellClickAction.SELL_ALL, sellAllClick.action());
 
+        // The fertilizer buy row sits directly below the sell-all row and maps to BUY_FERTILIZER.
+        assertTrue(l.buyFertY() > l.sellAllY(), "buy row must sit below the sell-all row");
+        var buyClick = HudBuilder.hitTestSellPanel(midX, l.buyFertY() + 2, sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.BUY_FERTILIZER, buyClick.action());
+        assertNull(buyClick.crop(), "buy row carries no crop");
+
         // Title bar and padding are dead zones: clicks there neither sell nor dismiss.
         var titleClick = HudBuilder.hitTestSellPanel(midX, l.y() + 4, sw, sh, farm);
         assertEquals(HudBuilder.SellClickAction.DEAD_ZONE, titleClick.action());
@@ -277,6 +283,66 @@ class HudBuilderTest {
                 HudBuilder.hitTestSellPanel(midX, l.y() + l.h() + 1, sw, sh, farm).action());
         assertEquals(HudBuilder.SellClickAction.OUTSIDE_PANEL,
                 HudBuilder.hitTestSellPanel(l.x() - 1, l.y() + l.h() / 2.0, sw, sh, farm).action());
+    }
+
+    @Test
+    void emptyBarnStillOffersFertilizerBuyRow() {
+        FarmState farm = new FarmState(4, 4, 100); // no produce at all
+        var l = HudBuilder.sellPanelLayout(1280, 720, farm);
+        assertTrue(l.rows().isEmpty());
+        assertEquals(-1, l.sellAllY(), "no sell-all row without produce");
+        assertTrue(l.buyFertY() > l.y() + HudBuilder.SELL_TITLE_H,
+                "buy row must sit inside the message body area");
+        assertTrue(l.buyFertY() + HudBuilder.SELL_ROW_H <= l.y() + l.h(),
+                "buy row must fit within the panel");
+
+        var click = HudBuilder.hitTestSellPanel(l.x() + l.w() / 2.0, l.buyFertY() + 2, 1280, 720, farm);
+        assertEquals(HudBuilder.SellClickAction.BUY_FERTILIZER, click.action());
+
+        // And the panel with the buy row still builds a valid mesh (message + buy row).
+        InputState input = new InputState();
+        input.sellPanelOpen = true;
+        assertValidHudMesh(HudBuilder.build(1280, 720, farm, input, 30_000L));
+    }
+
+    @Test
+    void weatherBadgeAndFertilizerCuesBuildCleanly() {
+        FarmState farm = new FarmState(4, 4, 500);
+        InputState input = new InputState();
+        input.hasSelection = true;
+        input.selX = 0;
+        input.selZ = 0;
+
+        // Every weather state must paint the badge without throwing (tint + name + countdown).
+        long period = org.chrisgruber.cropfall.common.sim.Weather.WEATHER_PERIOD_MILLIS;
+        for (int phase = 0; phase < 4; phase++) {
+            final long now = period * phase + 1_000L;
+            var mesh = assertDoesNotThrow(() -> HudBuilder.build(1280, 720, farm, input, now));
+            assertValidHudMesh(mesh);
+        }
+
+        // Narrow windows skip the badge (overlap guard) but still build cleanly.
+        assertValidHudMesh(HudBuilder.build(640, 720, farm, input, 1_000L));
+
+        // Fertilized GROWING plot (FERT tag) and fertilized READY plot ((HIGH) preview) both paint.
+        farm.level = 3; // pumpkin needs level 3
+        assertTrue(farm.plow(0, 0));
+        assertTrue(farm.plant(0, 0, CropType.PUMPKIN, 0));
+        farm.fertilizerBags = 2;
+        assertTrue(farm.fertilize(0, 0));
+        assertValidHudMesh(HudBuilder.build(1280, 720, farm, input, 30_000L));
+
+        farm.tick(farm.plot(0, 0).readyAtMillis);
+        assertEquals(PlotState.READY, farm.plot(0, 0).state);
+        assertValidHudMesh(HudBuilder.build(1280, 720, farm, input, farm.plot(0, 0).readyAtMillis));
+
+        // formatDuration boundaries: hour+/minute+/second-only forms, ceil-rounded so a live
+        // countdown never reads "0S" while time remains; never negative.
+        assertEquals("23H 59M", HudBuilder.formatDuration((23 * 3600 + 59 * 60 + 30) * 1000L));
+        assertEquals("42M 5S", HudBuilder.formatDuration((42 * 60 + 5) * 1000L));
+        assertEquals("8S", HudBuilder.formatDuration(8_000L));
+        assertEquals("9S", HudBuilder.formatDuration(8_400L), "partial seconds round up");
+        assertEquals("0S", HudBuilder.formatDuration(-5_000L));
     }
 
     @Test
@@ -336,9 +402,11 @@ class HudBuilderTest {
      * ACT tool (longest pill label), PUMPKIN seed card (its longer name beats WHEAT's extra icon
      * quads), GROWING+NEEDS-WATER inspector on a freshly planted dry pumpkin at the far corner —
      * the only reachable dry state (moisture snaps to 0, so no bar fill quad; timer "7M 0S TO
-     * READY") — and the sell panel open with every crop row + sell-all. Measured 1473 quads when
-     * the cap was raised 1600 -> 2048. (A forced moisture-24 "cue + fill" card measures ~24 more
-     * but is unreachable in play: 100->25 decay takes ~8100s while crops ripen within ~1680s.)
+     * READY") — and the sell panel open with every crop row + sell-all + fertilizer buy row.
+     * Measured 1709 quads after the weather badge / fertilizer integration (+236 over the 1473
+     * measured when the cap was raised 1600 -> 2048). (A forced moisture-24 "cue + fill" card
+     * measures ~24 more but is unreachable in play: 100->25 decay takes ~8100s while crops ripen
+     * within ~1680s.)
      */
     @Test
     void honestReachableWorstCaseStaysWithinHudBudget() {
@@ -364,17 +432,18 @@ class HudBuilderTest {
         int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
         assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
                 "honest worst case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
-        assertEquals(1473, quads,
+        assertEquals(1709, quads,
                 "HUD geometry changed — re-measure the worst case and update this pin"
                         + " (and MAX_HUD_QUADS headroom)");
     }
 
     /**
      * Absurd long-session numbers on the same structural skeleton: 10-digit coins and 6-digit
-     * stacks grow every count/price/total text. Measured 1589 quads — within 11 of the old 1600
-     * cap (Long-scale text overflowed it outright). Must build cleanly under 2048. (An earlier
-     * direct-field-poke variant measured 1590: plant() deducts the seed cost, turning one coin
-     * '9' into a '3', and this segment font draws '9' with one more rect than '3'.)
+     * stacks grow every count/price/total text. Measured 1825 quads after the weather badge /
+     * fertilizer integration (the old 1589 fit within 11 of the pre-2048 cap; Long-scale text
+     * overflowed 1600 outright). Must build cleanly under 2048. (An earlier direct-field-poke
+     * variant measured one quad more: plant() deducts the seed cost, turning one coin '9' into a
+     * '3', and this segment font draws '9' with one more rect than '3'.)
      */
     @Test
     void absurdLongSessionNumbersStaysWithinHudBudget() {
@@ -400,7 +469,7 @@ class HudBuilderTest {
         int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
         assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
                 "absurd-numbers case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
-        assertEquals(1589, quads,
+        assertEquals(1825, quads,
                 "HUD geometry changed — re-measure the worst case and update this pin"
                         + " (and MAX_HUD_QUADS headroom)");
     }

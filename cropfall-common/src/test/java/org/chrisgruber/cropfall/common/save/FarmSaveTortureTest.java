@@ -90,21 +90,29 @@ class FarmSaveTortureTest {
     }
 
     @Test
-    void longOfflineTimeJumpWitherRecovery(@TempDir Path dir) throws Exception {
+    void longOfflineTimeJumpPausesWitherGrace(@TempDir Path dir) throws Exception {
         Path slot = dir.resolve("farm.save.json");
         FarmState farm = new FarmState(2, 2, 200);
         farm.plow(0, 0);
         farm.plant(0, 0, CropType.WHEAT, 0L);
         FarmSave.save(farm, slot, 0L);
 
-        // Player returns 7 days later (604,800 seconds)
+        // Player returns 7 days later. The crop ripened while away, but the wither grace must
+        // not burn offline (Tier-1 #6 fairness): it is READY on arrival, not instantly WITHERED.
         long oneWeekLater = TimeUnit.DAYS.toMillis(7);
         FarmState reloaded = FarmSave.loadWithBackup(slot, oneWeekLater);
+        assertEquals(PlotState.READY, reloaded.plot(0, 0).state,
+                "offline ripening must not wither before the player can act");
 
-        // Wheat should have grown, passed its grace period, and withered
+        // The restored deadline lies in the future: grace survived the offline jump intact.
+        long extendedDeadline = reloaded.plot(0, 0).witherAtMillis;
+        assertTrue(extendedDeadline > oneWeekLater, "wither deadline must be pushed past arrival");
+
+        // Ignored after arrival it still withers once the (extended) grace expires...
+        reloaded.tick(extendedDeadline);
         assertEquals(PlotState.WITHERED, reloaded.plot(0, 0).state);
-        // Clearing withered crop should revert plot to PLOWED
-        assertEquals(0, reloaded.harvest(0, 0, oneWeekLater));
+        // ...and clearing a withered crop reverts the plot to PLOWED.
+        assertEquals(0, reloaded.harvest(0, 0, extendedDeadline));
         assertEquals(PlotState.PLOWED, reloaded.plot(0, 0).state);
     }
 
