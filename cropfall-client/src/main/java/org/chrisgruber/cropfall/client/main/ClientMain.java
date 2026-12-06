@@ -11,6 +11,8 @@ import org.slf4j.LoggerFactory;
  * Client entry point. macOS requires -XstartOnFirstThread for GLFW.
  * Flags: --frames=N runs N frames then exits (smoke test).
  *        --screenshot=path.png saves one frame to PNG (needs --frames to exit).
+ *        --timeOfDay=T pins the visual day/night clock to phase T in [0,1) for deterministic
+ *        screenshots (sim/autosave keep using real time; only rendering + HUD are shifted).
  */
 public final class ClientMain {
     private static final Logger log = LoggerFactory.getLogger(ClientMain.class);
@@ -18,16 +20,21 @@ public final class ClientMain {
     public static void main(String[] args) {
         int maxFrames = 0;
         String screenshot = null;
+        double timeOfDay = -1.0;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
             if (a.startsWith("--frames=")) {
                 maxFrames = Integer.parseInt(a.substring("--frames=".length()));
             } else if (a.startsWith("--screenshot=")) {
                 screenshot = a.substring("--screenshot=".length());
+            } else if (a.startsWith("--timeOfDay=")) {
+                timeOfDay = Double.parseDouble(a.substring("--timeOfDay=".length()));
             } else if ((a.equals("--frames") || a.equals("--test-frames")) && i + 1 < args.length) {
                 maxFrames = Integer.parseInt(args[++i]);
             } else if (a.equals("--screenshot") && i + 1 < args.length) {
                 screenshot = args[++i];
+            } else if (a.equals("--timeOfDay") && i + 1 < args.length) {
+                timeOfDay = Double.parseDouble(args[++i]);
             }
         }
         String os = System.getProperty("os.name", "").toLowerCase();
@@ -57,7 +64,7 @@ public final class ClientMain {
             farm = new FarmState(20, 20, 200);
         }
 
-        new FarmGame(farm, save, maxFrames, screenshot).run();
+        new FarmGame(farm, save, maxFrames, screenshot, timeOfDay).run();
 
         try {
             java.nio.file.Files.createDirectories(save.getParent());

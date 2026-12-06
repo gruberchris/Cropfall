@@ -129,6 +129,46 @@ class StructAutoCountTest {
     }
 
     @Test
+    void writeDescriptorSetCountMustBeExplicit() {
+        // VkWriteDescriptorSet.descriptorCount is NOT auto-derived from pBufferInfo/pImageInfo
+        // in LWJGL 3.4.3 — it stays 0, making every vkUpdateDescriptorSets a silent no-op. The
+        // result is descriptor sets that read as zeros: fully black scene/post output with zero
+        // return-code errors (the A1 black-screen bug). Production sets the count explicitly on
+        // every write; this test pins both the quirk and the explicit-count pattern.
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            org.lwjgl.vulkan.VkDescriptorBufferInfo.Buffer bufInfo =
+                    org.lwjgl.vulkan.VkDescriptorBufferInfo.calloc(1, stack)
+                            .buffer(0x1234L).offset(0).range(96);
+            org.lwjgl.vulkan.VkWriteDescriptorSet.Buffer w =
+                    org.lwjgl.vulkan.VkWriteDescriptorSet.calloc(1, stack)
+                            .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+                            .dstSet(0xABCL).dstBinding(0)
+                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                            .pBufferInfo(bufInfo);
+            assertEquals(0, w.get(0).descriptorCount(),
+                    "quirk gone? descriptorCount may now auto-derive — revisit the workaround");
+
+            // The production pattern: explicit count survives alongside the pointer info.
+            w.get(0).descriptorCount(1);
+            assertEquals(1, w.get(0).descriptorCount(), "explicit descriptorCount must stick");
+            assertEquals(0x1234L, w.get(0).pBufferInfo().buffer(), "buffer info must survive");
+
+            org.lwjgl.vulkan.VkDescriptorImageInfo.Buffer imgInfo =
+                    org.lwjgl.vulkan.VkDescriptorImageInfo.calloc(1, stack)
+                            .sampler(0x1L).imageView(0x2L)
+                            .imageLayout(VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            org.lwjgl.vulkan.VkWriteDescriptorSet.Buffer w2 =
+                    org.lwjgl.vulkan.VkWriteDescriptorSet.calloc(1, stack)
+                            .sType(VK10.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+                            .dstSet(0xABCL).dstBinding(1)
+                            .descriptorType(VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                            .descriptorCount(1)
+                            .pImageInfo(imgInfo);
+            assertEquals(1, w2.get(0).descriptorCount(), "CIS write count must stick");
+        }
+    }
+
+    @Test
     void documentsAutoCountQuirk() {
         // Documents WHY the explicit counts above exist. If a future LWJGL fixes the
         // codegen, this test starts failing — that is the signal to drop the workaround.

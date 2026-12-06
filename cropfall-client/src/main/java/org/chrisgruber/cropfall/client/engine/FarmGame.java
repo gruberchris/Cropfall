@@ -82,10 +82,19 @@ public final class FarmGame {
     /** Max camera smoothing step per frame; avoids huge glides after stalls/tab-out. */
     private static final float MAX_FRAME_DT = 0.1f;
 
+    /** Visual day/night cycle length; must match VulkanRenderer.calculateDayLighting. */
+    private static final long DAY_CYCLE_MS = 120_000L;
+
     private final FarmState farm;
     private final Path saveSlot;
     private final int maxFrames;
     private final String screenshotPath;
+    /**
+     * Milliseconds added to the clock handed to renderer/HUD so --timeOfDay can pin the visual
+     * day/night phase for deterministic screenshots. 0 = follow wall-clock (normal play). The
+     * simulation and autosave timestamps deliberately keep using real time.
+     */
+    private final long timeOffsetMs;
     private final Camera camera = new Camera();
     private final InputState input = new InputState();
     private final SoundManager sound = new SoundManager();
@@ -96,10 +105,27 @@ public final class FarmGame {
     private ScheduledExecutorService autosave;
 
     public FarmGame(FarmState farm, Path saveSlot, int maxFrames, String screenshotPath) {
+        this(farm, saveSlot, maxFrames, screenshotPath, -1.0);
+    }
+
+    /**
+     * @param timeOfDay visual day/night phase in [0,1) to pin the render clock to, or a negative
+     *                  value to follow wall-clock (normal play). See {@link #timeOffsetMs}.
+     */
+    public FarmGame(FarmState farm, Path saveSlot, int maxFrames, String screenshotPath,
+                    double timeOfDay) {
         this.farm = farm;
         this.saveSlot = saveSlot;
         this.maxFrames = maxFrames;
         this.screenshotPath = screenshotPath;
+        if (timeOfDay < 0.0 || timeOfDay >= 1.0) {
+            this.timeOffsetMs = 0L;
+        } else {
+            // Shift the wall clock so (now + offset) % cycle == timeOfDay * cycle at construction.
+            long target = (long) (timeOfDay * DAY_CYCLE_MS);
+            this.timeOffsetMs = ((target - System.currentTimeMillis()) % DAY_CYCLE_MS + DAY_CYCLE_MS)
+                    % DAY_CYCLE_MS;
+        }
     }
 
     public void run() {
@@ -170,7 +196,7 @@ public final class FarmGame {
                 if (farm.version != simVersionBefore) {
                     simChanged = true;
                 }
-                long nowMs = System.currentTimeMillis();
+                long nowMs = System.currentTimeMillis() + timeOffsetMs; // visual clock (see field)
                 int fbW;
                 int fbH;
                 try (MemoryStack stack = MemoryStack.stackPush()) {
