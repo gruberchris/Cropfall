@@ -41,8 +41,9 @@ public final class FarmMeshBuilder {
 
     public static MeshData build(FarmState farm, int selX, int selZ, EffectManager effects, long nowMillis) {
         int n = farm.width * farm.depth;
-        // 1 skirt + n grounds + up to 32 quads per crop + particle effects
-        int maxQuads = 1 + n + n * 32 + 400;
+        // Per plot worst case: ground(1) + furrows(3, tilled only) + crop geometry (wheat READY = 40),
+        // so 48 quads/plot is a safe bound. Plus 1 skirt quad and particle effects slack.
+        int maxQuads = 1 + n * 48 + 400;
         float[] v = new float[maxQuads * 4 * VERTEX_FLOATS];
         int[] idx = new int[maxQuads * 6];
         int[] cursor = {0, 0}; // [vertex-float cursor, index cursor]
@@ -59,6 +60,14 @@ public final class FarmMeshBuilder {
                 float[] rgb = groundColor(p, nowMillis, x == selX && z == selZ);
                 emitFlatQuad(v, idx, cursor, cx - PLOT_SIZE / 2, 0f, cz - PLOT_SIZE / 2,
                         PLOT_SIZE, PLOT_SIZE, rgb[0], rgb[1], rgb[2], 0f, 1f, 0f);
+
+                if (p.state == PlotState.PLOWED || p.state == PlotState.GROWING) {
+                    emitFurrows(v, idx, cursor, cx, cz, rgb);
+                }
+
+                if (x == selX && z == selZ) {
+                    emitSelectionRing(v, idx, cursor, cx, cz, nowMillis);
+                }
 
                 if (p.crop != null && (p.state == PlotState.GROWING || p.state == PlotState.READY || p.state == PlotState.WITHERED)) {
                     emitCrop3D(v, idx, cursor, p, cx, cz, nowMillis);
@@ -239,6 +248,22 @@ public final class FarmMeshBuilder {
         }
     }
 
+    /** Deterministic per-plot brightness jitter in [0.95, 1.05] derived from (x,z). Stable across frames/saves. */
+    static float plotJitter(int x, int z) {
+        int h = x * 0x27d4eb2d;
+        h ^= z * 0x165667b1;
+        h ^= h >>> 13;
+        h *= 0x5bd1e995;
+        h ^= h >>> 15;
+        float unit = (h & 0x7fffffff) / (float) 0x7fffffff; // 0..1
+        return 0.95f + 0.10f * unit;
+    }
+
+    /** Gentle 0..1 sine pulse for the selection highlight (~1.6s period, no strobing). */
+    static float selectionPulse(long nowMillis) {
+        return 0.5f + 0.5f * (float) Math.sin(nowMillis * (Math.PI / 800.0));
+    }
+
     static float[] groundColor(Plot p, long nowMillis, boolean selected) {
         float[] rgb;
         switch (p.state) {
@@ -253,6 +278,12 @@ public final class FarmMeshBuilder {
             default -> rgb = new float[]{0.2f, 0.2f, 0.2f};
         }
 
+        // Subtle deterministic per-plot color variation so the field is not a uniform slab
+        float jitter = plotJitter(p.x, p.z);
+        rgb[0] *= jitter;
+        rgb[1] *= jitter;
+        rgb[2] *= jitter;
+
         // Darken watered soil for clear visual confirmation of hydration
         if (p.watered && (p.state == PlotState.PLOWED || p.state == PlotState.GROWING)) {
             rgb[0] *= 0.65f;
@@ -261,11 +292,43 @@ public final class FarmMeshBuilder {
         }
 
         if (selected) {
-            rgb[0] = Math.min(1f, rgb[0] + 0.30f);
-            rgb[1] = Math.min(1f, rgb[1] + 0.30f);
-            rgb[2] = Math.min(1f, rgb[2] + 0.30f);
+            // Time-based pulsing brightness instead of a flat brighten
+            float boost = 0.14f + 0.20f * selectionPulse(nowMillis);
+            rgb[0] = Math.min(1f, rgb[0] + boost);
+            rgb[1] = Math.min(1f, rgb[1] + boost);
+            rgb[2] = Math.min(1f, rgb[2] + boost);
         }
         return rgb;
+    }
+
+    /** Emits 3 thin dark ridge stripes across a tilled plot so soil reads as furrows. */
+    private static void emitFurrows(float[] v, int[] idx, int[] cursor, float cx, float cz, float[] soil) {
+        // Darker than the (possibly watered/jittered) soil color; subtle and within plot bounds
+        float fr = soil[0] * 0.62f;
+        float fg = soil[1] * 0.62f;
+        float fb = soil[2] * 0.62f;
+        for (float dz : new float[]{-0.30f, 0f, 0.30f}) {
+            emitFlatQuad(v, idx, cursor, cx - 0.43f, 0.01f, cz + dz - 0.0375f,
+                    0.86f, 0.075f, fr, fg, fb, 0f, 1f, 0f);
+        }
+    }
+
+    /** Emits a glowing square outline around the selected plot, brightness pulsing with time. */
+    private static void emitSelectionRing(float[] v, int[] idx, int[] cursor, float cx, float cz, long nowMillis) {
+        float glow = 0.75f + 0.25f * selectionPulse(nowMillis);
+        float r = glow;
+        float g = 0.93f * glow;
+        float b = 0.45f * glow;
+        float y = 0.012f;
+        float half = PLOT_SIZE / 2f + 0.015f; // hugs the plot edge, just outside it
+        float t = 0.055f; // ring thickness
+
+        // North and south strips (along X)
+        emitFlatQuad(v, idx, cursor, cx - half, y, cz - half, half * 2f, t, r, g, b, 0f, 1f, 0f);
+        emitFlatQuad(v, idx, cursor, cx - half, y, cz + half - t, half * 2f, t, r, g, b, 0f, 1f, 0f);
+        // West and east strips (along Z)
+        emitFlatQuad(v, idx, cursor, cx - half, y, cz - half + t, t, half * 2f - 2f * t, r, g, b, 0f, 1f, 0f);
+        emitFlatQuad(v, idx, cursor, cx + half - t, y, cz - half + t, t, half * 2f - 2f * t, r, g, b, 0f, 1f, 0f);
     }
 
     /** Emits a flat horizontal quad on the X-Z plane at height y. */

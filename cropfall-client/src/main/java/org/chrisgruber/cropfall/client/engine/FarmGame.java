@@ -48,6 +48,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.chrisgruber.cropfall.client.audio.SoundManager;
+import org.chrisgruber.cropfall.client.audio.SoundManager.SoundId;
 import org.chrisgruber.cropfall.client.engine.InputState.Tool;
 import org.chrisgruber.cropfall.client.graphics.Camera;
 import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
@@ -68,13 +69,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Engine loop: GLFW input + fixed-step sim (20 Hz) + Vulkan render each frame.
+ * Engine loop: GLFW input + fixed-step sim (20 Hz) + damped orbit camera + Vulkan render each frame.
  * Controls: 1-5 tools, C cycle crop, click select+apply, Tab cycle, Space act,
  * H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
  */
 public final class FarmGame {
     private static final Logger log = LoggerFactory.getLogger(FarmGame.class);
     private static final double SIM_HZ = 20.0;
+    /** Max camera smoothing step per frame; avoids huge glides after stalls/tab-out. */
+    private static final float MAX_FRAME_DT = 0.1f;
 
     private final FarmState farm;
     private final Path saveSlot;
@@ -148,6 +151,9 @@ public final class FarmGame {
             while (!glfwWindowShouldClose(window) && (maxFrames <= 0 || frames < maxFrames)) {
                 glfwPollEvents();
                 long now = System.nanoTime();
+                // Per-frame delta for camera smoothing, clamped so stalls/tab-out don't cause a huge step.
+                float frameDt = Math.min(MAX_FRAME_DT, (float) ((now - lastSimNanos) / 1e9));
+                camera.update(frameDt);
                 acc += (now - lastSimNanos) / 1e9;
                 lastSimNanos = now;
                 int steps = 0;
@@ -283,7 +289,7 @@ public final class FarmGame {
                 }
                 case 4 -> input.tool = Tool.HARVEST;
             }
-            sound.play(660);
+            sound.play(SoundId.UI_CLICK);
             updateTitle();
             return;
         }
@@ -356,18 +362,50 @@ public final class FarmGame {
     void applyTool(int x, int z) {
         long now = System.currentTimeMillis();
         Plot p = farm.plot(x, z);
+        PlotState stateBefore = p.state;
+        int levelBefore = farm.level;
         boolean acted = false;
+        SoundId successSound = null;
         switch (input.tool) {
-            case PLOW -> acted = farm.plow(x, z);
-            case PLANT -> acted = farm.plant(x, z, input.crop, now);
-            case WATER -> acted = farm.water(x, z, now);
-            case HARVEST -> acted = farm.harvest(x, z, now) > 0 || p.state == PlotState.WITHERED;
+            case PLOW -> {
+                acted = farm.plow(x, z);
+                if (acted) successSound = SoundId.PLOW;
+            }
+            case PLANT -> {
+                acted = farm.plant(x, z, input.crop, now);
+                if (acted) successSound = SoundId.PLANT;
+            }
+            case WATER -> {
+                acted = farm.water(x, z, now);
+                if (acted) successSound = SoundId.WATER;
+            }
+            case HARVEST -> {
+                long earned = farm.harvest(x, z, now);
+                // stateBefore (not p.state): harvest() mutates a WITHERED plot to PLOWED,
+                // so clearing withered must be judged on the pre-action state.
+                acted = earned > 0 || stateBefore == PlotState.WITHERED;
+                if (earned > 0) successSound = SoundId.HARVEST;
+            }
             case ACT -> {
-                switch (p.state) {
-                    case GRASS -> acted = farm.plow(x, z);
-                    case PLOWED -> acted = farm.plant(x, z, input.crop, now);
-                    case GROWING -> acted = farm.water(x, z, now);
-                    case READY, WITHERED -> acted = farm.harvest(x, z, now) > 0 || p.state == PlotState.PLOWED;
+                switch (stateBefore) {
+                    case GRASS -> {
+                        acted = farm.plow(x, z);
+                        if (acted) successSound = SoundId.PLOW;
+                    }
+                    case PLOWED -> {
+                        acted = farm.plant(x, z, input.crop, now);
+                        if (acted) successSound = SoundId.PLANT;
+                    }
+                    case GROWING -> {
+                        acted = farm.water(x, z, now);
+                        if (acted) successSound = SoundId.WATER;
+                    }
+                    case READY, WITHERED -> {
+                        long earned = farm.harvest(x, z, now);
+                        // Same pre-action-state check as the HARVEST tool case.
+                        acted = earned > 0 || stateBefore == PlotState.WITHERED;
+                        if (earned > 0) successSound = SoundId.HARVEST;
+                    }
                 }
             }
         }
@@ -382,17 +420,20 @@ public final class FarmGame {
                 effects.spawnHarvest(cx, cz, 25, 10, now);
             }
 
-            sound.play(switch (p.state) {
-                case READY, PLOWED -> 880;
-                case GROWING -> 520;
-                default -> 660;
-            });
+            if (successSound != null) sound.play(successSound);
+            if (successSound == SoundId.HARVEST && farm.level > levelBefore) {
+                sound.play(SoundId.LEVEL_UP);
+            }
             updateTitle();
+        } else {
+            // Failed action: give the player audible feedback instead of silence.
+            sound.play(SoundId.DENIED);
         }
     }
 
     private void harvestAll(long now) {
         long total = 0;
+        int levelBefore = farm.level;
         for (int[] rc : farm.readyPlots()) {
             float cx = FarmMeshBuilder.centerX(farm, rc[0]);
             float cz = FarmMeshBuilder.centerZ(farm, rc[1]);
@@ -403,7 +444,11 @@ public final class FarmGame {
             }
         }
         if (total > 0) {
-            sound.play(990);
+            // One pooled source per play call, so this never cuts off other active sounds.
+            sound.play(SoundId.HARVEST);
+            if (farm.level > levelBefore) {
+                sound.play(SoundId.LEVEL_UP);
+            }
             log.info("harvest-all: +{} coins", total);
         }
         updateTitle();

@@ -104,4 +104,93 @@ class FarmMeshBuilderTest {
         }
         assertNull(FarmMeshBuilder.worldToPlot(farm, 1000f, 1000f));
     }
+
+    @Test
+    void groundJitterIsDeterministicAndVariesPerPlot() {
+        FarmState farm = new FarmState(4, 4, 500);
+
+        // Same inputs -> identical mesh (stable across frames)
+        var a = FarmMeshBuilder.build(farm, -1, -1, 1234L);
+        var b = FarmMeshBuilder.build(farm, -1, -1, 1234L);
+        assertArrayEquals(a.vertices(), b.vertices());
+        assertArrayEquals(a.indices(), b.indices());
+
+        // Jitter stays within +/-5% of the base color and differs between plots
+        float[] base = {0.15f, 0.42f, 0.15f}; // GRASS
+        boolean anyDifferent = false;
+        for (int x = 0; x < 4; x++) {
+            for (int z = 0; z < 4; z++) {
+                float[] c = FarmMeshBuilder.groundColor(farm.plot(x, z), 0, false);
+                for (int i = 0; i < 3; i++) {
+                    assertTrue(c[i] >= base[i] * 0.95f - 1e-6f && c[i] <= base[i] * 1.05f + 1e-6f,
+                            "Jittered color out of +/-5% band at (" + x + "," + z + ")");
+                }
+                if (c[0] != base[0] || c[1] != base[1] || c[2] != base[2]) anyDifferent = true;
+            }
+        }
+        assertTrue(anyDifferent, "Per-plot ground colors should not all be identical");
+
+        // Jitter is a pure function of (x,z)
+        assertEquals(FarmMeshBuilder.plotJitter(3, 7), FarmMeshBuilder.plotJitter(3, 7), 0f);
+    }
+
+    @Test
+    void selectedPlotColorPulsesWithTime() {
+        FarmState farm = new FarmState(2, 2, 500);
+        var plot = farm.plot(1, 1);
+
+        // Pulse period is ~1600ms; quarter-period samples land on different brightness levels
+        float[] atZero = FarmMeshBuilder.groundColor(plot, 0L, true);
+        float[] atQuarter = FarmMeshBuilder.groundColor(plot, 400L, true);
+
+        // Deterministic for the same timestamp
+        assertArrayEquals(atZero, FarmMeshBuilder.groundColor(plot, 0L, true));
+
+        boolean differs = false;
+        for (int i = 0; i < 3; i++) {
+            if (atZero[i] != atQuarter[i]) differs = true;
+        }
+        assertTrue(differs, "Selected plot color should vary with nowMillis");
+
+        // Selection still brightens relative to unselected on average
+        float[] plain = FarmMeshBuilder.groundColor(plot, 0L, false);
+        assertTrue(atZero[1] > plain[1]);
+    }
+
+    @Test
+    void tilledPlotsGetFurrowsAndSelectionRingWithoutOverflow() {
+        FarmState farm = new FarmState(8, 8, 500);
+        for (int x = 0; x < 8; x++) {
+            for (int z = 0; z < 8; z++) {
+                farm.plow(x, z);
+            }
+        }
+        // Selected plot exercises the pulsing ring path too
+        var mesh = FarmMeshBuilder.build(farm, 3, 5, 700L);
+
+        assertEquals(0, mesh.vertices().length % (4 * FarmMeshBuilder.VERTEX_FLOATS));
+        int maxVert = mesh.vertices().length / FarmMeshBuilder.VERTEX_FLOATS - 1;
+        for (int i : mesh.indices()) {
+            assertTrue(i >= 0 && i <= maxVert, "Index " + i + " out of range");
+        }
+
+        // Furrows add geometry: per tilled plot 3 ridge quads, plus the selection ring's 4 quads.
+        // Total = skirt(1) + grounds(64) + furrows(192) + ring(4).
+        int plowedQuads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertEquals(1 + 64 + 64 * 3 + 4, plowedQuads);
+
+        // Stress the budget: a full farm of ready wheat (heaviest crop geometry) must not overflow
+        FarmState big = new FarmState(20, 20, 10_000_000);
+        big.level = 10;
+        for (int x = 0; x < 20; x++) {
+            for (int z = 0; z < 20; z++) {
+                big.plow(x, z);
+                assertTrue(big.plant(x, z, CropType.WHEAT, 0));
+            }
+        }
+        long readyTime = big.plot(0, 0).readyAtMillis + 100;
+        big.tick(readyTime);
+        var stressMesh = FarmMeshBuilder.build(big, 0, 0, readyTime);
+        assertTrue(stressMesh.vertices().length > 0);
+    }
 }
