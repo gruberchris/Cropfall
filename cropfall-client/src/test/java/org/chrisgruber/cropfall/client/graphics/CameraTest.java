@@ -3,6 +3,7 @@ package org.chrisgruber.cropfall.client.graphics;
 import static org.junit.jupiter.api.Assertions.*;
 import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.junit.jupiter.api.Test;
 
@@ -326,5 +327,49 @@ class CameraTest {
         double dLen = Math.sqrt(decayed[0] * (double) decayed[0]
                 + decayed[1] * (double) decayed[1] + decayed[2] * (double) decayed[2]);
         assertTrue(rLen > dLen, "re-trigger must restore amplitude");
+    }
+
+    // ---- A3.12 world-to-screen projection (floating labels) ----
+
+    @Test
+    void projectToScreenRoundTripsThroughPickRay() {
+        Camera cam = new Camera();
+        cam.orbit(20, 8); // non-default angles: the pin must hold for any view
+        int w = 1280;
+        int h = 720;
+        Matrix4f vp = cam.viewProjection((float) w / h);
+
+        // A ground point near the farm center projects on-screen, and feeding those pixels back
+        // through pickRay + intersectGround lands on the SAME world point — the exact inverse of
+        // projectToScreen under this pipeline's Y-flipped NDC convention. This is what keeps a
+        // floating "+1 WHEAT" label glued to its plot at any camera angle/zoom/shake.
+        float wx = 3.5f;
+        float wz = -2.25f;
+        float[] px = Camera.projectToScreen(wx, 0f, wz, vp, w, h);
+        assertNotNull(px, "a point near the look-at target must be in front of the camera");
+        assertTrue(px[0] > 0 && px[0] < w && px[1] > 0 && px[1] < h,
+                "projection landed off-screen: (" + px[0] + "," + px[1] + ")");
+        float[] ray = cam.pickRay(px[0], px[1], w, h);
+        float[] ground = Camera.intersectGround(ray);
+        assertNotNull(ground);
+        assertEquals(wx, ground[0], 1e-2f, "round-trip X drifted — projection/pick conventions diverged");
+        assertEquals(wz, ground[1], 1e-2f, "round-trip Z drifted — projection/pick conventions diverged");
+
+        // Higher world Y must read higher on screen (smaller pixel y): NDC -1 is the top row.
+        float[] low = Camera.projectToScreen(0f, 0f, 0f, vp, w, h);
+        float[] high = Camera.projectToScreen(0f, 3f, 0f, vp, w, h);
+        assertNotNull(low);
+        assertNotNull(high);
+        assertTrue(high[1] < low[1], "a point above the ground must project ABOVE it on screen");
+    }
+
+    @Test
+    void projectToScreenRejectsPointsBehindTheCamera() {
+        Camera cam = new Camera();
+        Matrix4f vp = cam.viewProjection(16f / 9f);
+        Vector3f eye = cam.eye();
+        // The look-at target is the origin, so doubling the eye position puts the point directly
+        // BEHIND the camera: clip w <= 0 and callers must skip it rather than draw a mirror image.
+        assertNull(Camera.projectToScreen(eye.x() * 2f, eye.y(), eye.z() * 2f, vp, 800, 600));
     }
 }

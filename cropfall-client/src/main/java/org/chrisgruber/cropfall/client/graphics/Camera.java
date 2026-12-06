@@ -2,6 +2,7 @@ package org.chrisgruber.cropfall.client.graphics;
 
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import org.joml.Vector4f;
 
 /** Orbit camera around the farm center. Pure math, no Vulkan calls (unit-testable). */
 public final class Camera {
@@ -184,6 +185,25 @@ public final class Camera {
         if (Math.abs(dy) < 1e-6f || dy > 0) return null;
         float t = -ray[1] / dy;
         return new float[]{ray[0] + ray[3] * t, ray[2] + ray[5] * t};
+    }
+
+    /**
+     * Projects a world point to screen pixels using the SAME view-projection {@link #pickRay}
+     * inverts — the exact inverse of its NDC mapping under this pipeline's Y-flipped convention:
+     * pixel x = (ndcX + 1) / 2 * width, and NDC -1 is the image TOP row (so screen y grows with
+     * ndcY, matching HudBuilder's top-left-origin layout). Returns {px, py}, or null when the
+     * point is behind the camera (clip w &lt;= 0) — callers must skip those labels rather than
+     * draw a mirrored position. Pinned by CameraTest's project-then-pick round trip.
+     */
+    public static float[] projectToScreen(float wx, float wy, float wz, Matrix4f vp,
+                                          int screenW, int screenH) {
+        Vector4f clip = new Vector4f(wx, wy, wz, 1f).mul(vp);
+        if (clip.w() <= 0f) return null; // behind the camera / on the w=0 plane
+        float ndcX = clip.x() / clip.w();
+        float ndcY = clip.y() / clip.w();
+        float px = (ndcX + 1f) * 0.5f * screenW;
+        float py = (ndcY + 1f) * 0.5f * screenH; // NDC -1 = top row, matching pickRay's mapping
+        return new float[]{px, py};
     }
 
     /**

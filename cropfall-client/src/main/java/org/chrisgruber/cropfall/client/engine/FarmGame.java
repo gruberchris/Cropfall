@@ -102,6 +102,11 @@ public final class FarmGame {
     private final SoundManager sound = new SoundManager();
     private final org.chrisgruber.cropfall.client.graphics.EffectManager effects =
             new org.chrisgruber.cropfall.client.graphics.EffectManager();
+    /** A3.12 HUD motion state (intro, coin tick-up, XP ease, toasts, slot pulses, labels). */
+    private final org.chrisgruber.cropfall.client.ui.HudMotion motion =
+            new org.chrisgruber.cropfall.client.ui.HudMotion();
+    /** A3.12 wither-warning scanner: one toast per crop instance entering the final minute. */
+    private final WitherWatcher witherWatcher = new WitherWatcher();
     private Renderer renderer;
     private long window;
     private ScheduledExecutorService autosave;
@@ -120,6 +125,9 @@ public final class FarmGame {
         this.saveSlot = saveSlot;
         this.maxFrames = maxFrames;
         this.screenshotPath = screenshotPath;
+        // A3.12: seed the coin display with the loaded balance — loading a save must never replay
+        // an earn as a tick-up animation.
+        motion.seedCoins(farm.coins);
         if (timeOfDay < 0.0 || timeOfDay >= 1.0) {
             this.timeOffsetMs = 0L;
         } else {
@@ -185,6 +193,12 @@ public final class FarmGame {
                 // Per-frame delta for camera smoothing, clamped so stalls/tab-out don't cause a huge step.
                 float frameDt = Math.min(MAX_FRAME_DT, (float) ((now - lastSimNanos) / 1e9));
                 camera.update(frameDt);
+                // A3.12 HUD motion runs on the same clamped session dt as the camera — no wall
+                // clock — and re-syncs the sim-driven values every frame so toasts, tick-ups and
+                // labels animate deterministically.
+                motion.update(frameDt);
+                motion.setCoinTarget(farm.coins);
+                motion.syncXp(farm.xp, farm.level);
                 acc += (now - lastSimNanos) / 1e9;
                 lastSimNanos = now;
                 int steps = 0;
@@ -197,6 +211,11 @@ public final class FarmGame {
                 }
                 if (farm.version != simVersionBefore) {
                     simChanged = true;
+                }
+                // A3.12 wither warnings: SIM clock — the same one readyAt/witherAt are stamped
+                // with (the visual clock's --timeOfDay offset must not shift these).
+                for (String msg : witherWatcher.poll(farm, System.currentTimeMillis())) {
+                    motion.pushToast(msg);
                 }
                 long nowMs = System.currentTimeMillis() + timeOffsetMs; // visual clock (see field)
                 sound.updateAmbience(nowMs); // B4: crossfade/schedule ambience for this frame's time
@@ -215,7 +234,7 @@ public final class FarmGame {
                     fbW = w.get(0);
                     fbH = h.get(0);
                 }
-                renderer.render(farm, camera, input, effects, fbW, fbH,
+                renderer.render(farm, camera, input, effects, motion, fbW, fbH,
                         input.hasSelection ? input.selX : -1,
                         input.hasSelection ? input.selZ : -1, nowMs);
                 frames++;
@@ -400,7 +419,7 @@ public final class FarmGame {
                 }
                 case 4 -> input.tool = Tool.HARVEST;
             }
-            sound.play(SoundId.UI_CLICK);
+            uiSlotChosen(slot); // A3.12: UI_CLICK + slot pulse (shared with keys 1-5)
             updateTitle();
             return;
         }
@@ -422,20 +441,29 @@ public final class FarmGame {
         long now = System.currentTimeMillis();
         switch (key) {
             case GLFW_KEY_ESCAPE -> glfwSetWindowShouldClose(window, true);
-            case GLFW_KEY_1 -> input.tool = Tool.PLOW;
+            case GLFW_KEY_1 -> {
+                input.tool = Tool.PLOW;
+                uiSlotChosen(0); // A3.12: click + pulse feedback for keyboard tool choice too
+            }
             case GLFW_KEY_2 -> {
                 input.tool = Tool.PLANT;
                 input.crop = CropType.WHEAT;
+                uiSlotChosen(1);
             }
             case GLFW_KEY_3 -> {
                 input.tool = Tool.PLANT;
                 input.crop = CropType.CARROT;
+                uiSlotChosen(2);
             }
             case GLFW_KEY_4 -> {
                 input.tool = Tool.PLANT;
                 input.crop = CropType.PUMPKIN;
+                uiSlotChosen(3);
             }
-            case GLFW_KEY_5 -> input.tool = Tool.HARVEST;
+            case GLFW_KEY_5 -> {
+                input.tool = Tool.HARVEST;
+                uiSlotChosen(4);
+            }
             case GLFW_KEY_S -> {
                 input.sellPanelOpen = !input.sellPanelOpen;
                 sound.play(SoundId.UI_CLICK);
@@ -513,6 +541,8 @@ public final class FarmGame {
                 }
             }
             case HARVEST -> {
+                CropType harvestedCrop = p.crop;      // capture before harvest() clears the plot
+                boolean highQuality = p.fertilized;   // drives quality AND the label tint
                 long earned = farm.harvest(x, z, now);
                 // stateBefore (not p.state): harvest() mutates a WITHERED plot to PLOWED,
                 // so clearing withered must be judged on the pre-action state.
@@ -520,6 +550,7 @@ public final class FarmGame {
                 if (earned > 0) {
                     successSound = SoundId.HARVEST;
                     effects.spawnHarvest(cx, cz, now);
+                    pushHarvestLabel(harvestedCrop, highQuality, cx, cz);
                 } else if (stateBefore == PlotState.WITHERED) {
                     effects.spawnWitherPuff(cx, cz, now); // gray crumble on clear
                 }
@@ -548,12 +579,15 @@ public final class FarmGame {
                         }
                     }
                     case READY, WITHERED -> {
+                        CropType harvestedCrop = p.crop;   // same pre-mutation capture as above
+                        boolean highQuality = p.fertilized;
                         long earned = farm.harvest(x, z, now);
                         // Same pre-action-state check as the HARVEST tool case.
                         acted = earned > 0 || stateBefore == PlotState.WITHERED;
                         if (earned > 0) {
                             successSound = SoundId.HARVEST;
                             effects.spawnHarvest(cx, cz, now);
+                            pushHarvestLabel(harvestedCrop, highQuality, cx, cz);
                         } else if (stateBefore == PlotState.WITHERED) {
                             effects.spawnWitherPuff(cx, cz, now);
                         }
@@ -567,6 +601,7 @@ public final class FarmGame {
                 sound.play(SoundId.LEVEL_UP);
                 camera.triggerShake(0.4f); // A3.11: level-up kick
             }
+            announceProgress(levelBefore); // A3.12: level-up / crop-unlock toasts
             updateTitle();
         } else {
             // Failed action: give the player audible feedback instead of silence.
@@ -574,16 +609,41 @@ public final class FarmGame {
         }
     }
 
+    /** A3.12 floating "+1 CROP" label at the harvested plot; HIGH quality (fertilized) reads green. */
+    private void pushHarvestLabel(CropType crop, boolean highQuality, float wx, float wz) {
+        String name = crop != null ? crop.displayName.toUpperCase() : "CROP";
+        if (highQuality) {
+            motion.pushLabel(wx, 0.9f, wz, "+1 " + name, 0.55f, 0.95f, 0.60f);
+        } else {
+            motion.pushLabel(wx, 0.9f, wz, "+1 " + name, 1.0f, 0.88f, 0.25f);
+        }
+    }
+
+    /** A3.12 toasts for a level-up and any crop unlocks crossed between the two levels. */
+    private void announceProgress(int levelBefore) {
+        if (farm.level <= levelBefore) return;
+        motion.pushToast("LEVEL UP! LEVEL " + farm.level);
+        for (CropType c : CropType.values()) {
+            if (c.requiredLevel > levelBefore && c.requiredLevel <= farm.level) {
+                motion.pushToast(c.displayName.toUpperCase() + " UNLOCKED");
+            }
+        }
+    }
+
     private void harvestAll(long now) {
         long total = 0;
         int levelBefore = farm.level;
         for (int[] rc : farm.readyPlots()) {
+            Plot p = farm.plot(rc[0], rc[1]);
+            CropType harvestedCrop = p.crop;    // capture before harvest() clears the plot
+            boolean highQuality = p.fertilized;
             float cx = FarmMeshBuilder.centerX(farm, rc[0]);
             float cz = FarmMeshBuilder.centerZ(farm, rc[1]);
             long earned = farm.harvest(rc[0], rc[1], now);
             if (earned > 0) {
                 total += earned;
                 effects.spawnHarvest(cx, cz, now);
+                pushHarvestLabel(harvestedCrop, highQuality, cx, cz); // pool caps the swarm
             }
         }
         if (total > 0) {
@@ -594,6 +654,7 @@ public final class FarmGame {
                 sound.play(SoundId.LEVEL_UP);
                 camera.triggerShake(0.4f); // stronger kick wins when both fire
             }
+            announceProgress(levelBefore); // A3.12: level-up / crop-unlock toasts
             log.info("harvest-all: +{} coins", total);
         }
         updateTitle();
@@ -686,7 +747,14 @@ public final class FarmGame {
             input.selZ++;
         }
         sound.play(SoundId.SELL);
+        motion.pushToast("FARM EXPANDED TO " + farm.width + "X" + farm.depth); // A3.12
         log.info("expanded farm to {}x{} for {} coins", farm.width, farm.depth, cost);
+    }
+
+    /** A3.12 shared feedback for choosing a hotbar tool: click chime plus the slot's gold pulse. */
+    private void uiSlotChosen(int slot) {
+        sound.play(SoundId.UI_CLICK);
+        motion.pulseSlot(slot);
     }
 
     private void updateTitle() {

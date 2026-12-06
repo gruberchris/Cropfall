@@ -483,4 +483,92 @@ class HudBuilderTest {
             assertTrue(i >= 0 && i <= maxVert, "Index " + i + " out of range [0, " + maxVert + "]");
         }
     }
+
+    // ---- A3.12 motion layers ----
+
+    /**
+     * Motion worst case: the absurd-numbers skeleton PLUS every motion layer at its bound —
+     * TOAST_MAX toasts of TOAST_MAX_CHARS most-expensive-glyph text, LABEL_MAX floating labels of
+     * LABEL_MAX_CHARS, and all SLOT_COUNT pulses live. The vector font's costliest glyph is 'Q'
+     * (mask 0x3F = 6 rects plus the tail stroke = 7), so this pins the true ceiling the tripwire
+     * must never reach. Labels are pre-projected here exactly as VulkanRenderer.projectLabels does.
+     */
+    @Test
+    void motionWorstCaseStaysWithinHudBudget() {
+        long now = 30_000L;
+        FarmState farm = new FarmState(64, 64, 9_999_999_999L);
+        farm.level = 99;
+        InputState input = new InputState();
+        input.tool = Tool.ACT;
+        input.crop = CropType.PUMPKIN;
+        input.hasSelection = true;
+        input.selX = 63;
+        input.selZ = 63;
+        input.sellPanelOpen = true;
+        farm.inventory.add(CropType.WHEAT, 999_999L);
+        farm.inventory.add(CropType.CARROT, 999_999L);
+        farm.inventory.add(CropType.PUMPKIN, 999_999L);
+        assertTrue(farm.plow(63, 63));
+        assertTrue(farm.plant(63, 63, CropType.PUMPKIN, now));
+
+        HudMotion motion = new HudMotion();
+        String worstToast = "Q".repeat(HudMotion.TOAST_MAX_CHARS);
+        String worstLabel = "Q".repeat(HudMotion.LABEL_MAX_CHARS);
+        for (int i = 0; i < HudMotion.TOAST_MAX; i++) motion.pushToast(worstToast);
+        for (int i = 0; i < HudMotion.LABEL_MAX; i++) {
+            motion.pushLabel(0f, 1f, 0f, worstLabel, 1f, 0.88f, 0.25f);
+        }
+        for (int i = 0; i < HudMotion.SLOT_COUNT; i++) motion.pulseSlot(i);
+
+        java.util.List<HudBuilder.ScreenLabel> labels = new java.util.ArrayList<>();
+        for (int i = 0; i < motion.activeLabelCount(); i++) {
+            labels.add(new HudBuilder.ScreenLabel(motion.labelText(i), 100f + i * 40f, 300f,
+                    motion.labelR(i), motion.labelG(i), motion.labelB(i), motion.labelAlpha(i)));
+        }
+
+        var mesh = assertDoesNotThrow(() -> HudBuilder.build(1280, 720, farm, input, now, motion, labels),
+                "motion worst-case HUD build must not throw");
+        assertValidHudMesh(mesh);
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
+                "motion worst case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
+        assertEquals(3121, quads,
+                "HUD geometry changed — re-measure the motion worst case and update this pin"
+                        + " (and MAX_HUD_QUADS headroom)");
+    }
+
+    /**
+     * Motion build alpha/slide pins: with a fresh motion (intro progress 0) every vertex fades in
+     * from alpha 0 and the bottom row starts slid down; once the intro completes the static-HUD
+     * geometry is untouched (alpha back to 1, slide back to 0 — toasts/labels/pulses aside).
+     */
+    @Test
+    void motionIntroFadesAndSlidesThenSettles() {
+        long now = 30_000L;
+        FarmState farm = new FarmState(4, 4, 500);
+        InputState input = new InputState();
+
+        HudMotion motion = new HudMotion(); // session time 0: intro progress 0
+        var fresh = HudBuilder.build(1280, 720, farm, input, now, motion, null);
+        for (int i = 9; i < fresh.vertices().length; i += FarmMeshBuilder.VERTEX_FLOATS) {
+            assertEquals(0f, fresh.vertices()[i], 1e-6f, "intro frame 0 must be fully transparent");
+        }
+
+        // Step past the intro: every vertex is opaque again (no slide assertion needed — slide
+        // only moves y, and alpha settling proves the motion context reset cleanly).
+        for (int i = 0; i < 60; i++) motion.update(1f / 60f);
+        var settled = HudBuilder.build(1280, 720, farm, input, now, motion, null);
+        boolean sawOpaque = false;
+        for (int i = 9; i < settled.vertices().length; i += FarmMeshBuilder.VERTEX_FLOATS) {
+            assertEquals(1f, settled.vertices()[i], 1e-6f, "post-intro HUD must be fully opaque");
+            sawOpaque = true;
+        }
+        assertTrue(sawOpaque);
+
+        // The no-motion overload is byte-identical to the pre-motion static HUD (alpha always 1).
+        var statik = HudBuilder.build(1280, 720, farm, input, now);
+        for (int i = 9; i < statik.vertices().length; i += FarmMeshBuilder.VERTEX_FLOATS) {
+            assertEquals(1f, statik.vertices()[i], 1e-6f);
+        }
+    }
 }
