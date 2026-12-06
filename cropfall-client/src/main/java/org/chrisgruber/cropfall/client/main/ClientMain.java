@@ -31,8 +31,9 @@ public final class ClientMain {
             }
         }
         String os = System.getProperty("os.name", "").toLowerCase();
-        if (os.contains("mac")) {
-            log.warn("macOS detected: launch with -XstartOnFirstThread or glfwInit will fail");
+        if (os.contains("mac") && !startedOnFirstThread()) {
+            log.warn("macOS detected but -XstartOnFirstThread is not set: glfwInit will fail. "
+                    + "Launch via scripts/run.sh or add the flag to your JVM options.");
         }
         log.info("LWJGL {} java={}", org.lwjgl.Version.getVersion(), Runtime.version());
 
@@ -65,5 +66,16 @@ public final class ClientMain {
         } catch (Exception e) {
             log.error("save on exit failed", e);
         }
+    }
+
+    /**
+     * True when the macOS Java launcher started this JVM on the first thread, i.e. it was
+     * given -XstartOnFirstThread (required by GLFW/Cocoa). The launcher consumes that flag
+     * itself, so it never appears in RuntimeMXBean input arguments; instead it exports
+     * JAVA_STARTED_ON_FIRST_THREAD_&lt;pid&gt;=1 into the process environment. LWJGL's GLFW
+     * uses the same signal to decide whether glfwInit may run on this thread.
+     */
+    private static boolean startedOnFirstThread() {
+        return "1".equals(System.getenv("JAVA_STARTED_ON_FIRST_THREAD_" + ProcessHandle.current().pid()));
     }
 }
