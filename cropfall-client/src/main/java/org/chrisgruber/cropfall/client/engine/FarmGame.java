@@ -200,6 +200,12 @@ public final class FarmGame {
                 }
                 long nowMs = System.currentTimeMillis() + timeOffsetMs; // visual clock (see field)
                 sound.updateAmbience(nowMs); // B4: crossfade/schedule ambience for this frame's time
+                // A3.13 night fireflies: same visual clock and the same night rule as the ambience,
+                // so fireflies and crickets always agree on what "night" means.
+                float timeOfDay = (float) ((nowMs % DAY_CYCLE_MS) / (double) DAY_CYCLE_MS);
+                effects.tickAmbient(timeOfDay,
+                        farm.width * FarmMeshBuilder.PITCH / 2f,
+                        farm.depth * FarmMeshBuilder.PITCH / 2f, nowMs);
                 int fbW;
                 int fbH;
                 try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -478,63 +484,84 @@ public final class FarmGame {
         int levelBefore = farm.level;
         boolean acted = false;
         SoundId successSound = null;
+        // A3.13: effects are spawned by the action that succeeded, NOT guessed from the post-action
+        // plot state — the old guesswork showed plow dirt on harvest (harvest resets to PLOWED) and
+        // golden sparkles + a stale hardcoded "+25" badge on plant (left over from the pre-inventory
+        // era when harvest paid coins directly).
+        float cx = FarmMeshBuilder.centerX(farm, x);
+        float cz = FarmMeshBuilder.centerZ(farm, z);
         switch (input.tool) {
             case PLOW -> {
                 acted = farm.plow(x, z);
-                if (acted) successSound = SoundId.PLOW;
+                if (acted) {
+                    successSound = SoundId.PLOW;
+                    effects.spawnPlow(cx, cz, now);
+                }
             }
             case PLANT -> {
                 acted = farm.plant(x, z, input.crop, now);
-                if (acted) successSound = SoundId.PLANT;
+                if (acted) {
+                    successSound = SoundId.PLANT;
+                    effects.spawnPlantLeaves(cx, cz, now);
+                }
             }
             case WATER -> {
                 acted = farm.water(x, z, now);
-                if (acted) successSound = SoundId.WATER;
+                if (acted) {
+                    successSound = SoundId.WATER;
+                    effects.spawnWaterSplash(cx, cz, now);
+                }
             }
             case HARVEST -> {
                 long earned = farm.harvest(x, z, now);
                 // stateBefore (not p.state): harvest() mutates a WITHERED plot to PLOWED,
                 // so clearing withered must be judged on the pre-action state.
                 acted = earned > 0 || stateBefore == PlotState.WITHERED;
-                if (earned > 0) successSound = SoundId.HARVEST;
+                if (earned > 0) {
+                    successSound = SoundId.HARVEST;
+                    effects.spawnHarvest(cx, cz, now);
+                } else if (stateBefore == PlotState.WITHERED) {
+                    effects.spawnWitherPuff(cx, cz, now); // gray crumble on clear
+                }
             }
             case ACT -> {
                 switch (stateBefore) {
                     case GRASS -> {
                         acted = farm.plow(x, z);
-                        if (acted) successSound = SoundId.PLOW;
+                        if (acted) {
+                            successSound = SoundId.PLOW;
+                            effects.spawnPlow(cx, cz, now);
+                        }
                     }
                     case PLOWED -> {
                         acted = farm.plant(x, z, input.crop, now);
-                        if (acted) successSound = SoundId.PLANT;
+                        if (acted) {
+                            successSound = SoundId.PLANT;
+                            effects.spawnPlantLeaves(cx, cz, now);
+                        }
                     }
                     case GROWING -> {
                         acted = farm.water(x, z, now);
-                        if (acted) successSound = SoundId.WATER;
+                        if (acted) {
+                            successSound = SoundId.WATER;
+                            effects.spawnWaterSplash(cx, cz, now);
+                        }
                     }
                     case READY, WITHERED -> {
                         long earned = farm.harvest(x, z, now);
                         // Same pre-action-state check as the HARVEST tool case.
                         acted = earned > 0 || stateBefore == PlotState.WITHERED;
-                        if (earned > 0) successSound = SoundId.HARVEST;
+                        if (earned > 0) {
+                            successSound = SoundId.HARVEST;
+                            effects.spawnHarvest(cx, cz, now);
+                        } else if (stateBefore == PlotState.WITHERED) {
+                            effects.spawnWitherPuff(cx, cz, now);
+                        }
                     }
                 }
             }
         }
         if (acted) {
-            float cx = FarmMeshBuilder.centerX(farm, x);
-            float cz = FarmMeshBuilder.centerZ(farm, z);
-            if (p.state == PlotState.PLOWED) {
-                effects.spawnPlow(cx, cz, now);
-            } else if (p.moisture > 0f) {
-                // Reads moisture directly (Plot javadoc rule: the watered flag is a legacy
-                // mirror). Equivalent to the old p.watered check today — FarmState maintains
-                // the mirror as exactly moisture > 0 — but no longer depends on it.
-                effects.spawnWater(cx, cz, now);
-            } else {
-                effects.spawnHarvest(cx, cz, 25, 10, now);
-            }
-
             if (successSound != null) sound.play(successSound);
             if (successSound == SoundId.HARVEST && farm.level > levelBefore) {
                 sound.play(SoundId.LEVEL_UP);
@@ -556,7 +583,7 @@ public final class FarmGame {
             long earned = farm.harvest(rc[0], rc[1], now);
             if (earned > 0) {
                 total += earned;
-                effects.spawnHarvest(cx, cz, earned, 10, now);
+                effects.spawnHarvest(cx, cz, now);
             }
         }
         if (total > 0) {

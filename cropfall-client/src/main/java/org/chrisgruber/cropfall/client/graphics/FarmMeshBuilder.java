@@ -100,7 +100,7 @@ public final class FarmMeshBuilder {
         int n = farm.width * farm.depth;
         // Per plot worst case: QUADS_PER_PLOT (ground + furrows + heaviest crop + selection ring).
         // Effects reserve the full pool budget only when an emitter is attached — the old flat +400
-        // slack was below what 256 particles + 64 badges can actually write (see EFFECT_QUAD_BUDGET).
+        // slack was below what the particle/ring pools can actually write (see EFFECT_QUAD_BUDGET).
         // Ghosts reserve their budget only on frames where echoes are live (the common case pays
         // nothing); MAX_SCENE_QUADS always counts them so the renderer buffers stay correct.
         boolean ghostsLive = ghosts != null && !ghosts.isEmpty();
