@@ -48,6 +48,14 @@ JVM_OPTS=(
     "-Xmx2g"
 )
 
+# JDK 23+ prints terminally-deprecation warnings for LWJGL's use of
+# sun.misc.Unsafe::objectFieldOffset (MemoryBackendUnsafeLegacy). Silence them;
+# the flag does not exist on older JVMs, so probe the major version first.
+java_major="$(java -version 2>&1 | head -n 1 | sed -E 's/[^0-9]*([0-9]+).*/\1/' || true)"
+if [[ "${java_major}" =~ ^[0-9]+$ ]] && (( java_major >= 23 )); then
+    JVM_OPTS+=("--sun-misc-unsafe-memory-access=allow")
+fi
+
 # macOS GLFW requirement: event loop must run on the main thread
 if [[ "$(uname -s)" == "Darwin" ]]; then
     JVM_OPTS+=("-XstartOnFirstThread")
