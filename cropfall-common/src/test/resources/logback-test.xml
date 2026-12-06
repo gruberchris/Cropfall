@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Test-scope logging for cropfall-common (logback-classic is a test dependency here;
+  the client ships its own runtime logback.xml).
+
+  Without this file logback falls back to BasicConfigurator (root=DEBUG), so the
+  save-resilience tests — which deliberately corrupt the primary save to exercise the
+  .bak fallback in FarmSave.loadWithBackup — printed full WARN stack traces that look
+  like build failures even though every test passes. Root drops to WARN and FarmSave's
+  expected-fallback warnings are silenced down to ERROR: unexpected problems still
+  surface, intentional corruption noise does not. Production logging is untouched.
+-->
+<configuration>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} -- %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- Expected in tests: corrupt/zero-byte/future-version primaries trigger the .bak
+         fallback, which logs WARN with the causing exception by design. -->
+    <logger name="org.chrisgruber.cropfall.common.save.FarmSave" level="ERROR"/>
+
+    <root level="WARN">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>
