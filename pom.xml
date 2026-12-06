@@ -140,6 +140,20 @@
                                     <exclude>META-INF/*.DSA</exclude>
                                     <exclude>META-INF/*.RSA</exclude>
                                     <exclude>**/module-info.class</exclude>
+                                    <!-- LWJGL ships a .sha1 checksum next to every bundled native in
+                                         BOTH the API jar and the natives-classifier jar, so shading
+                                         them together always reports overlapping resources. The uber
+                                         jar pins one LWJGL version end to end and Library's integrity
+                                         check skips silently when no .sha1 resource is on the class
+                                         path (verified against 3.4.3 bytecode), so dropping both
+                                         copies changes nothing at runtime and silences the noise. -->
+                                    <exclude>META-INF/*.sha1</exclude>
+                                    <exclude>META-INF/**/*.sha1</exclude>
+                                    <!-- Every input jar carries a manifest; ManifestResourceTransformer
+                                         (cropfall-client) rebuilds the uber-jar one from scratch with
+                                         Main-Class, so filtering the inputs out loses nothing and
+                                         removes the last overlapping-resource warning. -->
+                                    <exclude>META-INF/MANIFEST.MF</exclude>
                                 </excludes>
                             </filter>
                         </filters>
@@ -154,6 +168,14 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
                     <version>3.5.6</version>
+                    <configuration>
+                        <!-- Tests load LWJGL natives (shaderc/openal), which trips JDK 23+ warnings:
+                             restricted System::load and terminally-deprecated sun.misc.Unsafe access
+                             inside LWJGL's legacy memory backend. Same flags run.sh passes at runtime;
+                             safe unconditionally because maven.compiler.release is 25 (both options
+                             exist since JDK 17/23). -->
+                        <argLine>--enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow</argLine>
+                    </configuration>
                 </plugin>
             </plugins>
         </pluginManagement>
