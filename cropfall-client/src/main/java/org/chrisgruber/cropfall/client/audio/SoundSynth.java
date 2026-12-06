@@ -10,7 +10,7 @@ import java.util.Random;
 final class SoundSynth {
     static final int RATE = 22050;
     /** Peak amplitude for synthesized samples (of Short.MAX_VALUE ~32767). */
-    private static final double PEAK = 14000;
+    static final double PEAK = 14000;
 
     private SoundSynth() {
     }
@@ -194,14 +194,14 @@ final class SoundSynth {
         }
     }
 
-    // ---- helpers ----
+    // ---- helpers (package-private: AmbientSynth reuses them) ----
 
-    private static int ms(int millis) {
+    static int ms(int millis) {
         return RATE * millis / 1000;
     }
 
     /** Normalize to PEAK and convert to a mono-16 ShortBuffer (heap-backed; see synthesize()). */
-    private static ShortBuffer toSamples(double[] s, int n) {
+    static ShortBuffer toSamples(double[] s, int n) {
         double max = 0;
         for (double v : s) max = Math.max(max, Math.abs(v));
         double scale = max > 0 ? PEAK / max : 0;
