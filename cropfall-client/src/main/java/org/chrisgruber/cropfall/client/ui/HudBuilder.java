@@ -1,11 +1,15 @@
 package org.chrisgruber.cropfall.client.ui;
 
+import java.util.ArrayList;
+import java.util.List;
 import org.chrisgruber.cropfall.client.engine.InputState;
 import org.chrisgruber.cropfall.client.engine.InputState.Tool;
 import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
+import org.chrisgruber.cropfall.common.sim.Market;
 import org.chrisgruber.cropfall.common.sim.Plot;
+import org.chrisgruber.cropfall.common.sim.PlotState;
 
 /**
  * Procedural in-engine 2D HUD builder.
@@ -13,7 +17,8 @@ import org.chrisgruber.cropfall.common.sim.Plot;
  * - Top status bar: Coins, Level & XP progress, Active Tool mode, and Day/Night Clock
  * - Bottom-left: Active Seed & Crop selector card
  * - Bottom-center: 5-slot interactive hotbar + Quick Controls legend strip
- * - Bottom-right: Selected Plot inspector card (status, crop, water, timer, action prompt)
+ * - Bottom-right: Selected Plot inspector card (status, crop, soil moisture + needs-water cue, timer, action prompt)
+ * - Center overlay (only while open): Market sell panel with per-crop prices and click-to-sell rows
  */
 public final class HudBuilder {
     public static final int SLOT_W = 84;
@@ -22,9 +27,60 @@ public final class HudBuilder {
     public static final int TOTAL_SLOTS = 5;
     public static final int HOTBAR_TOTAL_W = TOTAL_SLOTS * SLOT_W + (TOTAL_SLOTS - 1) * SLOT_GAP;
 
-    private static final int MAX_HUD_QUADS = 1200;
+    /**
+     * Vertex budget for one HUD build. Raised 1200 -> 1600 with the market sell panel, then
+     * 1600 -> 2048 after measurement: the old "~820-quad base + ~470 panel ~= 1290" estimate was
+     * wrong (measured baseline is 855). Measured worst cases — both pinned by HudBuilderTest's
+     * saturation tests, which any future HUD addition must re-run and re-measure against:
+     * <ul>
+     *   <li>Honest reachable state — 64x64 farm, coins 12,345,678, level 99, ACT tool + PUMPKIN
+     *       seed card, GROWING+NEEDS-WATER inspector at (63,63), sell panel with every crop row —
+     *       emits <b>1473</b> quads.</li>
+     *   <li>Absurd long-session numbers (coins 9,999,999,999 + stacks of 999,999) emit <b>1589</b>:
+     *       within 11 quads of the old cap, and Long-scale text overflowed it outright.</li>
+     * </ul>
+     * 2048 leaves ~29% headroom (459 quads) over the absurd case. Overflow can no longer surface
+     * as a raw ArrayIndexOutOfBoundsException: {@link #emitQuad2D} tripwires with exact counts.
+     * Public because VulkanRenderer sizes its fixed buffers from this plus
+     * {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
+     */
+    public static final int MAX_HUD_QUADS = 2048;
+
+    /** Float capacity of one build's vertex array ({@link #MAX_HUD_QUADS} quads); the tripwire bound. */
+    private static final int MAX_BUILD_FLOATS = MAX_HUD_QUADS * 4 * FarmMeshBuilder.VERTEX_FLOATS;
+
+    /**
+     * Soil moisture (0..{@link FarmState#MOISTURE_MAX}) below which a GROWING plot's inspector
+     * shows an explicit NEEDS WATER cue. Anchor: at 25/100 the sim's growth scale is already
+     * down to ~0.44x nominal ({@code GROWTH_SCALE_DRY + (WET-DRY) * 0.25}), i.e. crops take
+     * more than twice as long — low enough that watering visibly matters, high enough that the
+     * cue fires well before bone dry. Strictly-below comparison: exactly 25 does not trigger.
+     */
+    public static final float NEEDS_WATER_MOISTURE = 25f;
+
+    /** Inspector moisture-tint endpoints: dry soil reads warm orange-red, saturated cool blue. */
+    private static final float[] MOIST_TINT_DRY = {0.98f, 0.45f, 0.15f};
+    private static final float[] MOIST_TINT_WET = {0.30f, 0.75f, 1.00f};
+
+    /** Bright alarm tone for the NEEDS WATER cue (distinct from the dry-end tint by context). */
+    private static final float[] NEEDS_WATER_RGB = {1.00f, 0.42f, 0.18f};
 
     private HudBuilder() {}
+
+    /**
+     * True when a GROWING plot's soil is below {@link #NEEDS_WATER_MOISTURE} and the player
+     * should be prompted to water it. Non-GROWING plots never need water (residual moisture on
+     * READY/WITHERED soil has no gameplay meaning), so they are excluded here — callers get a
+     * single safe predicate instead of re-deriving state + threshold checks.
+     */
+    static boolean needsWater(Plot p) {
+        return p.state == PlotState.GROWING && p.moisture < NEEDS_WATER_MOISTURE;
+    }
+
+    /** Moisture as a 0..1 fraction of {@link FarmState#MOISTURE_MAX}, defensively clamped. */
+    static float moistureFraction(Plot p) {
+        return Math.min(1f, Math.max(0f, p.moisture / FarmState.MOISTURE_MAX));
+    }
 
     public static int hotbarStartX(int screenW) {
         return Math.max(10, (screenW - HOTBAR_TOTAL_W) / 2);
@@ -46,6 +102,88 @@ public final class HudBuilder {
         return -1;
     }
 
+    // ---- Market Sell Panel ----
+
+    /** Sell panel width in pixels. */
+    public static final int SELL_PANEL_W = 380;
+    /** Height of one produce row (and of the sell-all row). */
+    static final int SELL_ROW_H = 28;
+    /** Height of the panel's title bar. */
+    static final int SELL_TITLE_H = 24;
+    /** Bottom padding inside the panel below the last row. */
+    private static final int SELL_PAD = 6;
+    /** Vertical gap between the panel bottom and the quick-controls legend strip top. */
+    private static final int SELL_PANEL_GAP = 6;
+
+    /** One clickable produce row: crop plus its top y (row spans [y, y + {@link #SELL_ROW_H})). */
+    record SellRow(CropType crop, int y) {}
+
+    /**
+     * Full sell-panel geometry for one (screenW, screenH, farm) snapshot. Shared by the painter
+     * and {@link #hitTestSellPanel} so pixels and hit regions can never drift apart. Rows exist
+     * only for crops with stock, in CropType ordinal order; {@code sellAllY} is -1 when the barn
+     * is empty (no rows, no sell-all row — just the message body).
+     */
+    record SellPanelLayout(int x, int y, int w, int h, List<SellRow> rows, int sellAllY) {}
+
+    /** Computes the panel layout. On very short screens the top clamps at y=58 (below the status bar). */
+    static SellPanelLayout sellPanelLayout(int screenW, int screenH, FarmState farm) {
+        int w = SELL_PANEL_W;
+        int x = Math.max(10, (screenW - w) / 2);
+        List<CropType> held = new ArrayList<>();
+        for (CropType crop : CropType.values()) {
+            if (farm.inventory.count(crop) > 0) held.add(crop);
+        }
+        int contentTop; // first row's y; title bar plus a 2px seam above it
+        int h;
+        if (held.isEmpty()) {
+            h = SELL_TITLE_H + 56; // message body only
+        } else {
+            h = SELL_TITLE_H + 2 + (held.size() + 1) * SELL_ROW_H + SELL_PAD; // rows + sell-all row
+        }
+        int bottom = hotbarStartY(screenH) - 24 /* legend strip */ - SELL_PANEL_GAP;
+        int y = Math.max(58, bottom - h);
+        contentTop = y + SELL_TITLE_H + 2;
+        List<SellRow> rows = new ArrayList<>();
+        for (int i = 0; i < held.size(); i++) {
+            rows.add(new SellRow(held.get(i), contentTop + i * SELL_ROW_H));
+        }
+        int sellAllY = held.isEmpty() ? -1 : contentTop + held.size() * SELL_ROW_H;
+        return new SellPanelLayout(x, y, w, h, rows, sellAllY);
+    }
+
+    /** What a click while the panel is open means. */
+    public enum SellClickAction {
+        /** Outside the panel: dismiss it (the click itself is swallowed — no world action). */
+        OUTSIDE_PANEL,
+        /** Inside the panel but not on a row (title bar / padding): ignore. */
+        DEAD_ZONE,
+        /** On a produce row: sell that crop's whole stack at market price. */
+        SELL_CROP,
+        /** On the sell-all row: sell everything held. */
+        SELL_ALL
+    }
+
+    /** Result of {@link #hitTestSellPanel}; {@code crop} is null unless action is SELL_CROP. */
+    public record SellClick(SellClickAction action, CropType crop) {}
+
+    /** Maps a cursor position to a sell-panel click using the same layout the painter uses. */
+    public static SellClick hitTestSellPanel(double mx, double my, int screenW, int screenH, FarmState farm) {
+        SellPanelLayout l = sellPanelLayout(screenW, screenH, farm);
+        if (mx < l.x() || mx > l.x() + l.w() || my < l.y() || my > l.y() + l.h()) {
+            return new SellClick(SellClickAction.OUTSIDE_PANEL, null);
+        }
+        for (SellRow row : l.rows()) {
+            if (my >= row.y() && my < row.y() + SELL_ROW_H) {
+                return new SellClick(SellClickAction.SELL_CROP, row.crop());
+            }
+        }
+        if (l.sellAllY() >= 0 && my >= l.sellAllY() && my < l.sellAllY() + SELL_ROW_H) {
+            return new SellClick(SellClickAction.SELL_ALL, null);
+        }
+        return new SellClick(SellClickAction.DEAD_ZONE, null);
+    }
+
     public static FarmMeshBuilder.MeshData build(int screenW, int screenH, FarmState farm,
                                                  InputState input, long nowMillis) {
         float[] v = new float[MAX_HUD_QUADS * 4 * FarmMeshBuilder.VERTEX_FLOATS];
@@ -63,6 +201,11 @@ public final class HudBuilder {
 
         // 4. Bottom-Right: Selected Plot Inspector Card
         buildPlotInspectorCard(v, idx, cursor, screenW, screenH, farm, input, nowMillis);
+
+        // 5. Center Overlay (only while open): Market Sell Panel — drawn last so it sits on top.
+        if (input.sellPanelOpen) {
+            buildSellPanel(v, idx, cursor, screenW, screenH, farm, nowMillis);
+        }
 
         // Trim unused vertices/indices
         float[] vv = new float[cursor[0]];
@@ -202,7 +345,7 @@ public final class HudBuilder {
         int startY = hotbarStartY(sh);
 
         // --- Controls Legend Strip (directly above hotbar) ---
-        String legend = "1-5 TOOL | C CROP | TAB SEL | SPACE ACT | H HARVEST ALL";
+        String legend = "1-5 TOOL | C CROP | TAB SEL | SPACE ACT | H HARVEST ALL | S SELL | E EXPAND";
         int legSize = 10;
         int legTw = textWidth(legend, legSize);
         int stripW = Math.max(HOTBAR_TOTAL_W + 40, legTw + 24);
@@ -334,12 +477,29 @@ public final class HudBuilder {
             }
             case GROWING -> {
                 String cropName = plot.crop != null ? plot.crop.displayName.toUpperCase() : "CROP";
-                String water = plot.watered ? "[W]" : "[DRY]";
-                float wr = plot.watered ? 0.35f : 1.0f;
-                float wg = plot.watered ? 0.80f : 0.75f;
-                float wb = plot.watered ? 1.0f : 0.25f;
 
-                emitText(v, idx, cursor, cropName + " " + water, cardX + 12, cardY + 28, 13, wr, wg, wb);
+                // Moisture readout replaces the old binary [W]/[DRY] label: exact percentage in a
+                // level tint (dry warm orange-red -> saturated cool blue), plus a thin bar under
+                // the text row for at-a-glance fill level. Crop name stays gold like the seed card.
+                float frac = moistureFraction(plot);
+                float mr = MOIST_TINT_DRY[0] + (MOIST_TINT_WET[0] - MOIST_TINT_DRY[0]) * frac;
+                float mg = MOIST_TINT_DRY[1] + (MOIST_TINT_WET[1] - MOIST_TINT_DRY[1]) * frac;
+                float mb = MOIST_TINT_DRY[2] + (MOIST_TINT_WET[2] - MOIST_TINT_DRY[2]) * frac;
+
+                emitText(v, idx, cursor, cropName, cardX + 12, cardY + 28, 13, 1.0f, 0.88f, 0.25f);
+                String moist = "MOIST " + Math.round(frac * 100) + "%";
+                emitText(v, idx, cursor, moist, cardX + 12 + textWidth(cropName, 13) + 8,
+                        cardY + 28, 13, mr, mg, mb);
+
+                // Moisture bar: dark trough across the card's inner width, tinted fill by level.
+                // Zero moisture emits only the trough (an empty bar reads as bone dry).
+                int barX = cardX + 12;
+                int barW = cardW - 24;
+                emitRect(v, idx, cursor, barX, cardY + 43, barW, 4, 0.14f, 0.16f, 0.20f);
+                if (frac > 0f) {
+                    emitRect(v, idx, cursor, barX, cardY + 43, barW * frac, 4, mr, mg, mb);
+                }
+
                 long remSec = Math.max(0, (plot.readyAtMillis - nowMillis + 999) / 1000);
                 String timeText;
                 if (remSec > 86400) {
@@ -349,13 +509,24 @@ public final class HudBuilder {
                 } else {
                     timeText = remSec + "S TO READY";
                 }
-                emitText(v, idx, cursor, timeText, cardX + 12, cardY + 50, 11,
-                        0.85f, 0.90f, 0.95f);
+                if (needsWater(plot)) {
+                    // Explicit cue while growth is already slowed to <=~0.44x; timer stays visible.
+                    emitText(v, idx, cursor, "NEEDS WATER", cardX + 12, cardY + 50, 11,
+                            NEEDS_WATER_RGB[0], NEEDS_WATER_RGB[1], NEEDS_WATER_RGB[2]);
+                    emitText(v, idx, cursor, timeText,
+                            cardX + 12 + textWidth("NEEDS WATER", 11) + 8, cardY + 50, 11,
+                            0.85f, 0.90f, 0.95f);
+                } else {
+                    emitText(v, idx, cursor, timeText, cardX + 12, cardY + 50, 11,
+                            0.85f, 0.90f, 0.95f);
+                }
             }
             case READY -> {
-                long yield = plot.crop != null ? plot.crop.yieldCoins : 0;
+                String cropName = plot.crop != null ? plot.crop.displayName.toUpperCase() : "CROP";
                 emitText(v, idx, cursor, "READY TO HARVEST", cardX + 12, cardY + 28, 13, 1.0f, 0.85f, 0.20f);
-                emitText(v, idx, cursor, "[SPACE] +" + yield + " COINS", cardX + 12, cardY + 50, 11,
+                // Harvest yields produce for the barn, not coins (inventory change): show what the
+                // action actually grants; selling happens through the market panel [S].
+                emitText(v, idx, cursor, "[SPACE] +1 " + cropName, cardX + 12, cardY + 50, 11,
                         0.95f, 0.95f, 1.0f);
             }
             case WITHERED -> {
@@ -363,6 +534,71 @@ public final class HudBuilder {
                 emitText(v, idx, cursor, "[SPACE] CLEAR PLOT", cardX + 12, cardY + 50, 11, 0.90f, 0.90f, 0.95f);
             }
         }
+    }
+
+    // ---- 5. Center Overlay: Market Sell Panel ----
+
+    /** Price-multiplier thresholds vs base value: at/above reads "good time to sell", at/below "weak". */
+    private static final double SELL_PRICE_GOOD = 1.05;
+    private static final double SELL_PRICE_WEAK = 0.95;
+
+    private static void buildSellPanel(float[] v, int[] idx, int[] cursor, int sw, int sh,
+                                       FarmState farm, long nowMillis) {
+        SellPanelLayout l = sellPanelLayout(sw, sh, farm);
+        Market market = new Market(); // stateless beyond its seed; default seed for normal play
+
+        // Panel backdrop + gold-ish border (market theme) and title bar.
+        emitRect(v, idx, cursor, l.x(), l.y(), l.w(), l.h(), 0.07f, 0.09f, 0.13f);
+        emitBorder(v, idx, cursor, l.x(), l.y(), l.w(), l.h(), 2, 0.55f, 0.45f, 0.18f);
+        emitRect(v, idx, cursor, l.x() + 2, l.y() + 2, l.w() - 4, SELL_TITLE_H - 4, 0.14f, 0.18f, 0.26f);
+        emitText(v, idx, cursor, "MARKET PRICES [S] CLOSE", l.x() + 10, l.y() + 7, 10, 1.0f, 0.85f, 0.30f);
+
+        if (l.rows().isEmpty()) {
+            emitCenteredText(v, idx, cursor, "NO PRODUCE TO SELL",
+                    l.x(), l.y() + SELL_TITLE_H + 8, l.w(), 16, 13, 0.65f, 0.70f, 0.80f);
+            emitCenteredText(v, idx, cursor, "[H] HARVEST READY CROPS FIRST",
+                    l.x(), l.y() + SELL_TITLE_H + 30, l.w(), 14, 10, 0.45f, 0.55f, 0.68f);
+            return;
+        }
+
+        for (SellRow row : l.rows()) {
+            long count = farm.inventory.count(row.crop());
+            long price = market.priceUnit(row.crop(), nowMillis);
+            double mult = market.multiplier(row.crop(), nowMillis);
+
+            // Row backdrop + crop icon.
+            emitRect(v, idx, cursor, l.x() + 6, row.y(), l.w() - 12, SELL_ROW_H - 2, 0.10f, 0.12f, 0.17f);
+            emitMiniCropIcon(v, idx, cursor, row.crop(), l.x() + 22, row.y() + SELL_ROW_H / 2 - 1);
+
+            // Name (gold), stack count, per-unit price tinted by market level, right-aligned total.
+            String name = row.crop().displayName.toUpperCase();
+            int tx = l.x() + 36;
+            emitText(v, idx, cursor, name, tx, row.y() + 7, 12, 1.0f, 0.88f, 0.25f);
+            tx += textWidth(name, 12) + 8;
+            String countStr = "X" + count;
+            emitText(v, idx, cursor, countStr, tx, row.y() + 7, 12, 0.90f, 0.92f, 0.95f);
+            tx += textWidth(countStr, 12) + 10;
+
+            float[] tint = mult >= SELL_PRICE_GOOD ? new float[]{0.35f, 0.90f, 0.45f}
+                    : mult <= SELL_PRICE_WEAK ? new float[]{0.98f, 0.50f, 0.25f}
+                    : new float[]{0.85f, 0.90f, 0.95f};
+            emitText(v, idx, cursor, "$" + price + " EA", tx, row.y() + 7, 12, tint[0], tint[1], tint[2]);
+
+            String totalStr = "$" + (count * price);
+            emitText(v, idx, cursor, totalStr, l.x() + l.w() - 12 - textWidth(totalStr, 12),
+                    row.y() + 7, 12, 0.55f, 0.85f, 1.00f);
+        }
+
+        // Sell-all row: gold-bordered strip; clicking it sells the whole barn at current prices.
+        long sum = 0;
+        for (SellRow row : l.rows()) {
+            sum += farm.inventory.count(row.crop()) * market.priceUnit(row.crop(), nowMillis);
+        }
+        int allY = l.sellAllY();
+        emitRect(v, idx, cursor, l.x() + 6, allY, l.w() - 12, SELL_ROW_H - 2, 0.16f, 0.20f, 0.28f);
+        emitBorder(v, idx, cursor, l.x() + 6, allY, l.w() - 12, SELL_ROW_H - 2, 1, 0.75f, 0.60f, 0.22f);
+        emitCenteredText(v, idx, cursor, "SELL ALL $" + sum,
+                l.x() + 6, allY, l.w() - 12, SELL_ROW_H - 2, 12, 1.0f, 0.85f, 0.30f);
     }
 
     // ---- 2D Primitive Emitters ----
@@ -399,6 +635,17 @@ public final class HudBuilder {
                                    float x2, float y2,
                                    float x3, float y3,
                                    float r, float g, float b) {
+        // Tripwire (mirrors VulkanRenderer.uploadCombinedMesh's pre-map check): build() sizes its
+        // arrays for exactly MAX_HUD_QUADS quads and every emitter funnels through here — the only
+        // write path into v/idx — so a budget breach would otherwise surface as a raw
+        // ArrayIndexOutOfBoundsException mid-frame. Fail loudly with exact numbers instead. One
+        // int compare per quad, no allocation; the element name isn't available this deep, so the
+        // quad's screen position is the cheap hint.
+        if (cursor[0] + 36 > MAX_BUILD_FLOATS) {
+            throw new IllegalStateException("HUD exceeds quad budget: emitted " + (cursor[0] / 36)
+                    + "/" + MAX_HUD_QUADS + " quads, next at (" + x0 + "," + y0 + ")"
+                    + " — re-measure with HudBuilderTest's saturation tests before raising the cap");
+        }
         int base = cursor[0] / FarmMeshBuilder.VERTEX_FLOATS;
         int vc = cursor[0];
         putV(v, vc, x0, y0, r, g, b);
@@ -558,6 +805,18 @@ public final class HudBuilder {
             }
             case 'Y' -> mask = 0x6E;
             case 'Z' -> mask = 0x5B;
+            case '%' -> {
+                // Two corner blocks plus stepped diagonal dots (axis-aligned approximation
+                // of the slash, matching this font's rect-only style).
+                int bw = Math.max(2, w / 2);
+                int bh = Math.max(2, h / 4);
+                emitRect(v, idx, cursor, x, y, bw, bh, r, g, b); // top-left block
+                emitRect(v, idx, cursor, x + w - bw, y + h - bh, bw, bh, r, g, b); // bottom-right block
+                int d = th; // diagonal dot size ~ stroke thickness
+                for (int i = 1; i <= 3; i++) {
+                    emitRect(v, idx, cursor, x + w * i / 4f - d / 2f, y + h * (4 - i) / 4f - d / 2f, d, d, r, g, b);
+                }
+            }
             case '$' -> {
                 mask = 0x6D;
                 emitRect(v, idx, cursor, x + w / 2 - 1, y - 2, 2, h + 4, r, g, b);

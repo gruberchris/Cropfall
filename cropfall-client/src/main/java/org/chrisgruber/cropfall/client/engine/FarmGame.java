@@ -8,6 +8,7 @@ import static org.lwjgl.glfw.GLFW.GLFW_KEY_4;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_5;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_C;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_DOWN;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_E;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_H;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_LEFT;
@@ -15,6 +16,7 @@ import static org.lwjgl.glfw.GLFW.GLFW_KEY_MINUS;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_EQUAL;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_R;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_RIGHT;
+import static org.lwjgl.glfw.GLFW.GLFW_KEY_S;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_SPACE;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_TAB;
 import static org.lwjgl.glfw.GLFW.GLFW_KEY_UP;
@@ -27,6 +29,7 @@ import static org.lwjgl.glfw.GLFW.glfwCreateWindow;
 import static org.lwjgl.glfw.GLFW.glfwDestroyWindow;
 import static org.lwjgl.glfw.GLFW.glfwGetCursorPos;
 import static org.lwjgl.glfw.GLFW.glfwGetFramebufferSize;
+import static org.lwjgl.glfw.GLFW.glfwGetWindowSize;
 import static org.lwjgl.glfw.GLFW.glfwInit;
 import static org.lwjgl.glfw.GLFW.glfwPollEvents;
 import static org.lwjgl.glfw.GLFW.glfwSetCursorPosCallback;
@@ -70,8 +73,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Engine loop: GLFW input + fixed-step sim (20 Hz) + damped orbit camera + Vulkan render each frame.
- * Controls: 1-5 tools, C cycle crop, click select+apply, Tab cycle, Space act,
- * H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
+ * Controls: 1-5 tools, C cycle crop, S sell panel, E expand farm, click select+apply, Tab cycle,
+ * Space act, H harvest-all, arrows orbit, +/- zoom, R reset cam, Esc quit.
  */
 public final class FarmGame {
     private static final Logger log = LoggerFactory.getLogger(FarmGame.class);
@@ -255,6 +258,8 @@ public final class FarmGame {
     private void pickAtCursor(boolean applyTool) {
         int fbW;
         int fbH;
+        int winW;
+        int winH;
         double mx;
         double my;
         try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -263,11 +268,38 @@ public final class FarmGame {
             glfwGetFramebufferSize(window, w, h);
             fbW = w.get(0);
             fbH = h.get(0);
+            IntBuffer ww = stack.mallocInt(1);
+            IntBuffer wh = stack.mallocInt(1);
+            glfwGetWindowSize(window, ww, wh);
+            winW = ww.get(0);
+            winH = wh.get(0);
             DoubleBuffer x = stack.mallocDouble(1);
             DoubleBuffer y = stack.mallocDouble(1);
             glfwGetCursorPos(window, x, y);
             mx = x.get(0);
             my = y.get(0);
+        }
+
+        // GLFW reports the cursor in window screen coordinates (points), but pickRay and the HUD hit
+        // tests work in framebuffer pixels — on HiDPI displays those differ by the content scale
+        // (2x on Retina), so raw coordinates would land every click far from the cursor. Convert once
+        // here; all consumers below must use pixel space.
+        double[] pix = Camera.cursorToPixels(mx, my, winW, winH, fbW, fbH);
+        mx = pix[0];
+        my = pix[1];
+
+        // Market sell panel is modal: while open, every click is consumed by it (a row sells,
+        // the title/padding does nothing, and a click outside dismisses without touching the world).
+        if (input.sellPanelOpen) {
+            var click = org.chrisgruber.cropfall.client.ui.HudBuilder.hitTestSellPanel(mx, my, fbW, fbH, farm);
+            switch (click.action()) {
+                case OUTSIDE_PANEL -> input.sellPanelOpen = false;
+                case DEAD_ZONE -> { }
+                case SELL_CROP -> sellCropAtMarket(click.crop());
+                case SELL_ALL -> sellEverythingAtMarket();
+            }
+            updateTitle();
+            return;
         }
 
         // Check if click hit bottom hotbar slots
@@ -325,6 +357,11 @@ public final class FarmGame {
                 input.crop = CropType.PUMPKIN;
             }
             case GLFW_KEY_5 -> input.tool = Tool.HARVEST;
+            case GLFW_KEY_S -> {
+                input.sellPanelOpen = !input.sellPanelOpen;
+                sound.play(SoundId.UI_CLICK);
+            }
+            case GLFW_KEY_E -> expandFarm();
             case GLFW_KEY_C -> input.cycleCrop(1);
             case GLFW_KEY_TAB -> cycleSelection(1);
             case GLFW_KEY_SPACE -> {
@@ -414,7 +451,10 @@ public final class FarmGame {
             float cz = FarmMeshBuilder.centerZ(farm, z);
             if (p.state == PlotState.PLOWED) {
                 effects.spawnPlow(cx, cz, now);
-            } else if (p.watered) {
+            } else if (p.moisture > 0f) {
+                // Reads moisture directly (Plot javadoc rule: the watered flag is a legacy
+                // mirror). Equivalent to the old p.watered check today — FarmState maintains
+                // the mirror as exactly moisture > 0 — but no longer depends on it.
                 effects.spawnWater(cx, cz, now);
             } else {
                 effects.spawnHarvest(cx, cz, 25, 10, now);
@@ -452,6 +492,61 @@ public final class FarmGame {
             log.info("harvest-all: +{} coins", total);
         }
         updateTitle();
+    }
+
+    /** Sells one crop's whole stack at its current market price; coin feedback via sound + log. */
+    private void sellCropAtMarket(CropType crop) {
+        long now = System.currentTimeMillis();
+        long units = farm.inventory.count(crop);
+        long earned = farm.sellHeld(crop, now);
+        if (earned > 0) {
+            sound.play(SoundId.SELL);
+            log.info("sold {}x {} at market price: +{} coins", units, crop.displayName, earned);
+        } else {
+            // Row vanished between paint and click (or empty stack): audible no-op instead of silence.
+            sound.play(SoundId.DENIED);
+        }
+    }
+
+    /** Sells every unit held at current market prices; coin feedback via sound + log. */
+    private void sellEverythingAtMarket() {
+        long earned = farm.sellEverything(System.currentTimeMillis());
+        if (earned > 0) {
+            sound.play(SoundId.SELL);
+            log.info("sold entire barn at market prices: +{} coins", earned);
+        } else {
+            sound.play(SoundId.DENIED);
+        }
+    }
+
+    /**
+     * Buys the next land ring via {@link FarmState#expand()}: ka-ching on success, DENIED with a
+     * reason in the log when at the cap or short on coins. The renderer needs no rebuild plumbing —
+     * it rebuilds the whole mesh from the farm every frame and sizes its buffers for MAX_FARM_SIZE.
+     */
+    private void expandFarm() {
+        if (!farm.canExpand()) {
+            sound.play(SoundId.DENIED);
+            log.info("expansion refused: farm already at the {}x{} cap", farm.width, farm.depth);
+            return;
+        }
+        long cost = farm.expansionCost();
+        if (farm.coins < cost) {
+            sound.play(SoundId.DENIED);
+            log.info("expansion refused: next ring costs {} coins, have {}", cost, farm.coins);
+            return;
+        }
+        boolean expanded = farm.expand(); // re-checked internally; cannot fail between the two checks (single-threaded input)
+        if (expanded && input.hasSelection) {
+            // expand() re-indexes every plot +1 per axis into a new grid; shift the selection by
+            // the same offset so the highlight stays on the same physical tile. With nothing
+            // selected (hasSelection == false) the stale selX/selZ are never read as valid —
+            // every consumer gates on hasSelection or bounds — so they stay untouched.
+            input.selX++;
+            input.selZ++;
+        }
+        sound.play(SoundId.SELL);
+        log.info("expanded farm to {}x{} for {} coins", farm.width, farm.depth, cost);
     }
 
     private void updateTitle() {

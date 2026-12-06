@@ -59,7 +59,8 @@ class FarmSessionTest {
                 new FarmMessage.PlayerAction(0, 0, ActionType.HARVEST, null), now + 60_000L);
         assertEquals(2, harvestRes.size());
         assertEquals(PlotState.PLOWED, ((FarmMessage.PlotUpdate) harvestRes.get(0)).state());
-        assertEquals(190 + 25, ((FarmMessage.BalanceUpdate) harvestRes.get(1)).coins());
+        // Harvest now yields inventory produce, not coins; balance is unchanged.
+        assertEquals(190, ((FarmMessage.BalanceUpdate) harvestRes.get(1)).coins());
     }
 
     @Test

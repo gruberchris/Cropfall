@@ -7,7 +7,34 @@ import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.chrisgruber.cropfall.common.sim.Plot;
 import org.chrisgruber.cropfall.common.sim.PlotState;
 
-/** Versioned DTO for atomic JSON saves. */
+/**
+ * Versioned DTO for atomic JSON saves.
+ *
+ * <p>Schema history:
+ * <ul>
+ *   <li><b>v1</b> (legacy): plots carry a boolean {@code watered} flag only — no moisture, no
+ *       inventory. Migrated on load: watered -> saturated soil, dry -> empty; inventory starts
+ *       empty.</li>
+ *   <li><b>v2</b>: adds per-plot {@code moisture} (float 0..{@link FarmState#MOISTURE_MAX}) and an
+ *       {@code inventory} array of {@code {"crop": "<CropType name>", "units": n}} entries in
+ *       CropType ordinal order, written only for crops with units &gt; 0. The legacy
+ *       {@code watered} flag is still emitted as a derived convenience ({@code moisture > 0}) for
+ *       old tooling, but loading ignores it: the mirror is always re-derived from moisture.</li>
+ * </ul>
+ *
+ * <p>Farm expansion ({@link FarmState#expand()}) needs NO schema change: {@code width}/{@code depth}
+ * already persist the current extent and every tile (including freshly claimed GRASS ring tiles)
+ * gets a plot row, so an expanded farm saves and reloads at its grown size with all plot state
+ * intact. Older, smaller saves simply load at their recorded extent.
+ *
+ * <p>Load tolerance (corrupt saves must never crash the loader): missing/empty inventory is fine
+ * (v1 files) and explicit JSON nulls for {@code plots}/{@code inventory} are tolerated, unknown
+ * crop names are skipped, non-positive units are skipped (not clamped — a
+ * negative count is corrupt data, zero is a no-op anyway), and moisture values outside
+ * 0..{@link FarmState#MOISTURE_MAX} (including NaN) are sanitized into that range. Versions below
+ * 1 or above {@link FarmState#SAVE_VERSION} are rejected with {@link IllegalStateException};
+ * {@code FarmSave.loadWithBackup}'s .bak fallback keeps corrupt/future saves recoverable.
+ */
 public final class SaveData {
     public int version = FarmState.SAVE_VERSION;
     public int width;
@@ -17,6 +44,8 @@ public final class SaveData {
     public int level;
     public long savedAtMillis;
     public List<PlotDto> plots = new ArrayList<>();
+    /** Produce counts, v2 only. Absent (v1 files) or empty -> empty inventory after load. */
+    public List<InventoryEntryDto> inventory = new ArrayList<>();
 
     public static final class PlotDto {
         public int x;
@@ -24,9 +53,18 @@ public final class SaveData {
         public PlotState state;
         public CropType crop;
         public long plantedAtMillis;
+        /** Legacy flag (v1). v2 writes it derived from moisture and ignores it on load. */
         public boolean watered;
+        /** Soil moisture 0..MOISTURE_MAX, v2 only. Absent in v1 files (Gson default: 0). */
+        public float moisture;
         public long readyAtMillis;
         public long witherAtMillis;
+    }
+
+    /** One inventory row: crop name + unit count. Unknown names are skipped on load. */
+    public static final class InventoryEntryDto {
+        public String crop;
+        public long units;
     }
 
     public static SaveData from(FarmState farm, long nowMillis) {
@@ -46,31 +84,78 @@ public final class SaveData {
                 d.state = p.state;
                 d.crop = p.crop;
                 d.plantedAtMillis = p.plantedAtMillis;
-                d.watered = p.watered;
+                d.moisture = p.moisture;
+                // Legacy convenience for old tooling: derived from moisture, never trusted on load.
+                d.watered = p.moisture > 0f;
                 d.readyAtMillis = p.readyAtMillis;
                 d.witherAtMillis = p.witherAtMillis;
                 s.plots.add(d);
+            }
+        }
+        // Deterministic ordinal order; zero-count crops are omitted to keep saves compact.
+        for (CropType crop : CropType.values()) {
+            long units = farm.inventory.count(crop);
+            if (units > 0) {
+                InventoryEntryDto e = new InventoryEntryDto();
+                e.crop = crop.name();
+                e.units = units;
+                s.inventory.add(e);
             }
         }
         return s;
     }
 
     public FarmState toFarmState() {
-        if (version != FarmState.SAVE_VERSION) {
+        if (version < 1 || version > FarmState.SAVE_VERSION) {
             throw new IllegalStateException("unsupported save version " + version);
         }
         FarmState farm = new FarmState(width, depth, coins);
         farm.xp = xp;
         farm.level = Math.max(1, level);
-        for (PlotDto d : plots) {
-            Plot p = farm.plot(d.x, d.z);
-            p.state = d.state;
-            p.crop = d.crop;
-            p.plantedAtMillis = d.plantedAtMillis;
-            p.watered = d.watered;
-            p.readyAtMillis = d.readyAtMillis;
-            p.witherAtMillis = d.witherAtMillis;
+        // Explicit JSON nulls overwrite the field initializers with null (Gson behavior), so both
+        // collections are guarded: null plots -> constructor-default all-GRASS farm at saved
+        // width/depth; null inventory -> empty. Tolerant load, not a .bak fallback trigger.
+        if (plots != null) {
+            for (PlotDto d : plots) {
+                Plot p = farm.plot(d.x, d.z);
+                p.state = d.state;
+                p.crop = d.crop;
+                p.plantedAtMillis = d.plantedAtMillis;
+                if (version == 1) {
+                    // v1 migration: no moisture field existed. Derive it from the legacy flag so
+                    // loaded soil matches the serialized view (wet save -> saturated soil).
+                    p.moisture = d.watered ? FarmState.MOISTURE_MAX : 0f;
+                } else {
+                    p.moisture = sanitizeMoisture(d.moisture);
+                }
+                // The wet mirror is always derived from moisture, never trusted from the file.
+                p.watered = p.moisture > 0f;
+                p.readyAtMillis = d.readyAtMillis;
+                p.witherAtMillis = d.witherAtMillis;
+            }
+        }
+        if (inventory != null) {
+            for (InventoryEntryDto e : inventory) {
+                CropType crop = parseCrop(e.crop);
+                if (crop == null || e.units <= 0) continue; // unknown names and non-positive units skipped
+                farm.inventory.add(crop, e.units);
+            }
         }
         return farm;
+    }
+
+    /** Clamp persisted moisture into 0..MOISTURE_MAX; NaN/negative/zero collapse to dry soil. */
+    private static float sanitizeMoisture(float m) {
+        if (Float.isNaN(m) || m <= 0f) return 0f;
+        return Math.min(m, FarmState.MOISTURE_MAX);
+    }
+
+    /** Exact enum-name lookup; null for unknown names so corrupt entries are skipped, not fatal. */
+    private static CropType parseCrop(String name) {
+        if (name == null) return null;
+        for (CropType crop : CropType.values()) {
+            if (crop.name().equals(name)) return crop;
+        }
+        return null;
     }
 }

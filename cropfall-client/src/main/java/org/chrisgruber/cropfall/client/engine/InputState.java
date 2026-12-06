@@ -11,6 +11,8 @@ public final class InputState {
     public int selX = 0;
     public int selZ = 0;
     public boolean hasSelection = false;
+    /** True while the market sell panel overlay is open (toggled with S). */
+    public boolean sellPanelOpen = false;
 
     public void cycleCrop(int dir) {
         CropType[] all = CropType.values();

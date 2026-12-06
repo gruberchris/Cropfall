@@ -15,6 +15,23 @@ public final class FarmMeshBuilder {
     public static final float PLOT_SIZE = 1.0f;
     public static final int VERTEX_FLOATS = 9;
 
+    /**
+     * Worst-case quads one plot can emit: ground(1) + furrows(3, tilled only) + heaviest crop
+     * geometry (wheat READY = 40) = 44, plus the selection ring's 4 quads on the selected plot
+     * (max 45 there). 48 keeps a small safety margin over all of those.
+     */
+    public static final int QUADS_PER_PLOT = 48;
+
+    /**
+     * Hard upper bound on scene quads for ANY farm within {@link FarmState#MAX_FARM_SIZE}:
+     * skirt(1) + every plot at {@link #QUADS_PER_PLOT} + the full effect pool budget. VulkanRenderer
+     * sizes its fixed vertex/index buffers from this plus {@code HudBuilder.MAX_HUD_QUADS}, so the
+     * two can never drift apart — keep emitters within these budgets or the tripwire in
+     * uploadCombinedMesh fires.
+     */
+    public static final int MAX_SCENE_QUADS =
+            1 + FarmState.MAX_FARM_SIZE * FarmState.MAX_FARM_SIZE * QUADS_PER_PLOT + EffectManager.EFFECT_QUAD_BUDGET;
+
     public record MeshData(float[] vertices, int[] indices) {}
 
     private FarmMeshBuilder() {}
@@ -41,9 +58,10 @@ public final class FarmMeshBuilder {
 
     public static MeshData build(FarmState farm, int selX, int selZ, EffectManager effects, long nowMillis) {
         int n = farm.width * farm.depth;
-        // Per plot worst case: ground(1) + furrows(3, tilled only) + crop geometry (wheat READY = 40),
-        // so 48 quads/plot is a safe bound. Plus 1 skirt quad and particle effects slack.
-        int maxQuads = 1 + n * 48 + 400;
+        // Per plot worst case: QUADS_PER_PLOT (ground + furrows + heaviest crop + selection ring).
+        // Effects reserve the full pool budget only when an emitter is attached — the old flat +400
+        // slack was below what 256 particles + 64 badges can actually write (see EFFECT_QUAD_BUDGET).
+        int maxQuads = 1 + n * QUADS_PER_PLOT + (effects != null ? EffectManager.EFFECT_QUAD_BUDGET : 0);
         float[] v = new float[maxQuads * 4 * VERTEX_FLOATS];
         int[] idx = new int[maxQuads * 6];
         int[] cursor = {0, 0}; // [vertex-float cursor, index cursor]
@@ -264,6 +282,30 @@ public final class FarmMeshBuilder {
         return 0.5f + 0.5f * (float) Math.sin(nowMillis * (Math.PI / 800.0));
     }
 
+    /**
+     * How much darker fully saturated soil renders versus bone dry, as a fraction of the base
+     * tint (0.35 = saturated soil is 65% brightness of dry). Chosen so the saturated endpoint
+     * matches the legacy binary wet-sheen look exactly; intermediate moisture levels lerp
+     * linearly between the two tones.
+     */
+    static final float MOISTURE_WET_DARKEN = 0.35f;
+
+    /**
+     * Soil darkens CONTINUOUSLY with moisture on tilled/growing plots instead of flipping on
+     * the legacy watered mirror: shade lerps from 1.0 (dry) to {@code 1 - MOISTURE_WET_DARKEN}
+     * (saturated), so a player can tell nearly-dry soil apart from saturated at a glance.
+     * Gated to PLOWED/GROWING because moisture only has gameplay meaning while a crop grows:
+     * READY/WITHERED plots may carry frozen residual moisture that should not read as "wet",
+     * and PLOWED soil is always dry today (the gate just keeps the rule structural).
+     */
+    static float moistureShade(Plot p) {
+        if ((p.state != PlotState.PLOWED && p.state != PlotState.GROWING) || p.moisture <= 0f) {
+            return 1f;
+        }
+        float wet = Math.min(1f, Math.max(0f, p.moisture / FarmState.MOISTURE_MAX));
+        return 1f - MOISTURE_WET_DARKEN * wet;
+    }
+
     static float[] groundColor(Plot p, long nowMillis, boolean selected) {
         float[] rgb;
         switch (p.state) {
@@ -284,11 +326,13 @@ public final class FarmMeshBuilder {
         rgb[1] *= jitter;
         rgb[2] *= jitter;
 
-        // Darken watered soil for clear visual confirmation of hydration
-        if (p.watered && (p.state == PlotState.PLOWED || p.state == PlotState.GROWING)) {
-            rgb[0] *= 0.65f;
-            rgb[1] *= 0.65f;
-            rgb[2] *= 0.65f;
+        // Wet soil darkens continuously with moisture (see moistureShade): dry -> base tone,
+        // saturated -> MOISTURE_WET_DARKEN darker. Reads from p.moisture, not the legacy mirror.
+        float shade = moistureShade(p);
+        if (shade < 1f) {
+            rgb[0] *= shade;
+            rgb[1] *= shade;
+            rgb[2] *= shade;
         }
 
         if (selected) {
@@ -303,7 +347,7 @@ public final class FarmMeshBuilder {
 
     /** Emits 3 thin dark ridge stripes across a tilled plot so soil reads as furrows. */
     private static void emitFurrows(float[] v, int[] idx, int[] cursor, float cx, float cz, float[] soil) {
-        // Darker than the (possibly watered/jittered) soil color; subtle and within plot bounds
+        // Darker than the (possibly moisture-tinted/jittered) soil color; subtle and within plot bounds
         float fr = soil[0] * 0.62f;
         float fg = soil[1] * 0.62f;
         float fb = soil[2] * 0.62f;

@@ -7,6 +7,8 @@ import org.chrisgruber.cropfall.client.engine.InputState.Tool;
 import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
+import org.chrisgruber.cropfall.common.sim.Plot;
+import org.chrisgruber.cropfall.common.sim.PlotState;
 import org.junit.jupiter.api.Test;
 
 class HudBuilderTest {
@@ -86,5 +88,330 @@ class HudBuilderTest {
         input.hasSelection = false;
         var noSelMesh = HudBuilder.build(1280, 720, farm, input, 10_000L);
         assertTrue(noSelMesh.vertices().length > 0);
+    }
+
+    @Test
+    void needsWaterOnlyForDryGrowingPlots() {
+        FarmState farm = new FarmState(2, 2, 500);
+        assertFalse(HudBuilder.needsWater(farm.plot(0, 0)), "GRASS never needs water");
+
+        assertTrue(farm.plow(0, 0));
+        assertFalse(HudBuilder.needsWater(farm.plot(0, 0)), "PLOWED soil never needs water");
+
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot g = farm.plot(0, 0);
+        assertTrue(HudBuilder.needsWater(g), "freshly planted dry soil needs water");
+
+        // Threshold is strictly-below: exactly NEEDS_WATER_MOISTURE does not cue.
+        g.moisture = HudBuilder.NEEDS_WATER_MOISTURE;
+        assertFalse(HudBuilder.needsWater(g));
+        g.moisture = HudBuilder.NEEDS_WATER_MOISTURE - 0.1f;
+        assertTrue(HudBuilder.needsWater(g));
+
+        farm.water(0, 0, 0);
+        assertFalse(HudBuilder.needsWater(g), "watered soil does not need water");
+
+        // Residual moisture on a ripe plot must NOT cue (no misleading prompt post-ripening).
+        g.state = PlotState.READY;
+        g.moisture = 10f;
+        assertFalse(HudBuilder.needsWater(g));
+
+        // Withered plots keep that same frozen residual and must not cue either: dead crops
+        // are never watered, so a prompt there would be misleading just like on READY.
+        g.state = PlotState.WITHERED;
+        assertFalse(HudBuilder.needsWater(g));
+    }
+
+    @Test
+    void moistureFractionClampsToUnitRange() {
+        FarmState farm = new FarmState(1, 1, 0);
+        Plot p = farm.plot(0, 0);
+        assertEquals(0f, HudBuilder.moistureFraction(p), 0f);
+        p.moisture = FarmState.MOISTURE_MAX;
+        assertEquals(1f, HudBuilder.moistureFraction(p), 0f);
+        // Defensive clamps: the sim never produces out-of-range moisture, but a negative or
+        // over-max value must not yield negative bar widths or >1 fills.
+        p.moisture = -5f;
+        assertEquals(0f, HudBuilder.moistureFraction(p), 0f);
+        p.moisture = 150f;
+        assertEquals(1f, HudBuilder.moistureFraction(p), 0f);
+    }
+
+    @Test
+    void growingInspectorMoistureReadoutBuildsCleanlyAndDeterministically() {
+        FarmState farm = new FarmState(2, 2, 500);
+        assertTrue(farm.plow(0, 0));
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // GROWING dry -> NEEDS WATER cue path
+        Plot p = farm.plot(0, 0);
+
+        InputState input = new InputState();
+        input.hasSelection = true;
+        input.selX = 0;
+        input.selZ = 0;
+
+        // Dry: cue text present, bar trough only (no fill quad at zero moisture).
+        var dryMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(dryMesh);
+
+        // Mid levels with identically shaped digits ("MOIST 30%" vs "MOIST 50%"): no cue,
+        // partial bar fill. Same element count — the bar reacts via width/color, never geometry.
+        // (Count equality is only asserted across same-digit-shape readouts: this segment font
+        // draws different digits with different rect counts, e.g. '9' has more segments than '3'.)
+        p.moisture = 30f;
+        var midMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(midMesh);
+
+        p.moisture = 50f;
+        var highMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(highMesh);
+        assertEquals(midMesh.vertices().length, highMesh.vertices().length);
+
+        // The dry inspector carries the NEEDS WATER cue text: strictly more geometry than the
+        // cue-free mid-level card (which only adds a single fill quad in exchange).
+        assertTrue(dryMesh.vertices().length > midMesh.vertices().length,
+                "NEEDS WATER cue should add visible geometry to the dry inspector");
+
+        // Saturated reads "MOIST 100%" — one digit longer than two-digit levels, so its mesh is
+        // legitimately larger; it must still build cleanly and deterministically.
+        p.moisture = FarmState.MOISTURE_MAX;
+        var wetMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(wetMesh);
+
+        // Deterministic for identical inputs (vector HUD has no wall-clock dependence here).
+        var wetAgain = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertArrayEquals(wetMesh.vertices(), wetAgain.vertices());
+        assertArrayEquals(wetMesh.indices(), wetAgain.indices());
+    }
+
+    @Test
+    void moistureBarQuadsArePinnedInGeometry() {
+        FarmState farm = new FarmState(2, 2, 500);
+        assertTrue(farm.plow(0, 0));
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // GROWING dry -> NEEDS WATER cue path
+        Plot p = farm.plot(0, 0);
+
+        InputState input = new InputState();
+        input.hasSelection = true;
+        input.selX = 0;
+        input.selZ = 0;
+
+        // m=0 emits the trough only (fraction 0 skips the fill); m=6 adds exactly one narrow
+        // fill quad. Both levels sit below the needs-water threshold, so both cards carry the
+        // identical cue and timer text, and "MOIST 0%" vs "MOIST 6%" draw digits with equal
+        // rect counts ('0' and '6' masks are both 6 segments) — the vertex delta is therefore
+        // exactly one fill quad, with no digit-shape correction needed.
+        var dryMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        p.moisture = 6f;
+        var dampMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+
+        assertEquals(dryMesh.vertices().length + 4 * FarmMeshBuilder.VERTEX_FLOATS,
+                dampMesh.vertices().length, "the fill quad must be the only geometry difference");
+
+        // Direct geometric pin on the bar row itself: exactly one quad (the trough) when dry,
+        // two (trough + fill) when damp. Deleting either emitRect in HudBuilder's GROWING case
+        // drops one of these counts and fails this test.
+        int barY = HudBuilder.hotbarStartY(720) + 43; // inspector card row: cardY + 43, height 4
+        assertEquals(1, countQuadsInRow(dryMesh, barY), "trough quad missing at moisture 0");
+        assertEquals(2, countQuadsInRow(dampMesh, barY), "fill quad missing at moisture 6");
+    }
+
+    /** Counts quads whose y extent lies exactly in the inspector's moisture-bar row [barY, barY+4]. */
+    private static int countQuadsInRow(FarmMeshBuilder.MeshData mesh, int barY) {
+        float[] v = mesh.vertices();
+        int stride = 4 * FarmMeshBuilder.VERTEX_FLOATS;
+        int count = 0;
+        for (int q = 0; q * stride < v.length; q++) {
+            float ymin = Float.MAX_VALUE;
+            float ymax = -Float.MAX_VALUE;
+            for (int i = 0; i < 4; i++) {
+                float y = v[q * stride + i * FarmMeshBuilder.VERTEX_FLOATS + 1];
+                ymin = Math.min(ymin, y);
+                ymax = Math.max(ymax, y);
+            }
+            if (ymin == barY && ymax == barY + 4) count++;
+        }
+        return count;
+    }
+
+    // ---- Market sell panel (U-SELL-UI) ----
+
+    @Test
+    void sellPanelRowsFollowInventoryAndHitTestMapsClicks() {
+        FarmState farm = new FarmState(4, 4, 100);
+        farm.inventory.add(CropType.WHEAT, 2);
+        farm.inventory.add(CropType.PUMPKIN, 1); // CARROT deliberately left at zero: no row for it
+
+        var l = HudBuilder.sellPanelLayout(1280, 720, farm);
+        assertEquals(2, l.rows().size());
+        assertEquals(CropType.WHEAT, l.rows().get(0).crop(), "rows follow CropType ordinal order");
+        assertEquals(CropType.PUMPKIN, l.rows().get(1).crop());
+        assertTrue(l.sellAllY() > 0);
+        // Panel sits above the quick-controls legend strip and never under the top status bar.
+        assertTrue(l.y() >= 58);
+        assertTrue(l.y() + l.h() <= HudBuilder.hotbarStartY(720) - 24,
+                "panel must not overlap the legend strip / hotbar");
+
+        int sw = 1280;
+        int sh = 720;
+        int midX = l.x() + l.w() / 2;
+
+        var wheatClick = HudBuilder.hitTestSellPanel(midX, l.rows().get(0).y(), sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.SELL_CROP, wheatClick.action());
+        assertEquals(CropType.WHEAT, wheatClick.crop(), "row top edge is inclusive");
+
+        var pumpkinClick = HudBuilder.hitTestSellPanel(midX, l.rows().get(1).y() + HudBuilder.SELL_ROW_H - 1, sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.SELL_CROP, pumpkinClick.action());
+        assertEquals(CropType.PUMPKIN, pumpkinClick.crop(), "row bottom edge is exclusive");
+
+        var sellAllClick = HudBuilder.hitTestSellPanel(midX, l.sellAllY() + 2, sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.SELL_ALL, sellAllClick.action());
+
+        // Title bar and padding are dead zones: clicks there neither sell nor dismiss.
+        var titleClick = HudBuilder.hitTestSellPanel(midX, l.y() + 4, sw, sh, farm);
+        assertEquals(HudBuilder.SellClickAction.DEAD_ZONE, titleClick.action());
+
+        // Outside the panel in any direction dismisses it.
+        assertEquals(HudBuilder.SellClickAction.OUTSIDE_PANEL,
+                HudBuilder.hitTestSellPanel(5, 5, sw, sh, farm).action());
+        assertEquals(HudBuilder.SellClickAction.OUTSIDE_PANEL,
+                HudBuilder.hitTestSellPanel(midX, l.y() + l.h() + 1, sw, sh, farm).action());
+        assertEquals(HudBuilder.SellClickAction.OUTSIDE_PANEL,
+                HudBuilder.hitTestSellPanel(l.x() - 1, l.y() + l.h() / 2.0, sw, sh, farm).action());
+    }
+
+    @Test
+    void sellPanelClampsTopOnVeryShortScreens() {
+        FarmState farm = new FarmState(4, 4, 100);
+        farm.inventory.add(CropType.WHEAT, 1);
+        farm.inventory.add(CropType.CARROT, 1);
+        farm.inventory.add(CropType.PUMPKIN, 1);
+        // 200px-tall window: the natural position would push the panel under the status bar.
+        var l = HudBuilder.sellPanelLayout(1280, 200, farm);
+        assertEquals(58, l.y(), "panel top clamps below the status bar on short screens");
+    }
+
+    @Test
+    void sellPanelBuildsDeterministicallyAndScalesWithStock() {
+        FarmState farm = new FarmState(4, 4, 100);
+        InputState input = new InputState();
+        input.hasSelection = true;
+        input.selX = 0;
+        input.selZ = 0;
+        input.sellPanelOpen = true;
+
+        // Empty barn: message-only panel still builds a valid mesh.
+        var emptyMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(emptyMesh);
+
+        // Full stock on the selected GROWING plot: worst-case HUD load (panel + inspector bar).
+        farm.inventory.add(CropType.WHEAT, 12);
+        farm.inventory.add(CropType.CARROT, 7);
+        farm.inventory.add(CropType.PUMPKIN, 3);
+        var fullMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(fullMesh);
+        assertTrue(fullMesh.vertices().length > emptyMesh.vertices().length,
+                "rows + sell-all row add geometry over the empty-barn message");
+
+        // Deterministic for identical inputs: prices derive only from (seed, crop, nowMillis).
+        var fullAgain = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertArrayEquals(fullMesh.vertices(), fullAgain.vertices());
+        assertArrayEquals(fullMesh.indices(), fullAgain.indices());
+
+        // Closing the panel removes exactly the overlay: back to the base HUD geometry.
+        input.sellPanelOpen = false;
+        var closedMesh = HudBuilder.build(1280, 720, farm, input, 30_000L);
+        assertValidHudMesh(closedMesh);
+        assertTrue(closedMesh.vertices().length < fullMesh.vertices().length);
+
+        // A different instant repaints (prices may shift) but stays a valid mesh.
+        input.sellPanelOpen = true;
+        var laterMesh = HudBuilder.build(1280, 720, farm, input, 30_000L + HudBuilder.SELL_ROW_H);
+        assertValidHudMesh(laterMesh);
+    }
+
+    // ---- Worst-case HUD saturation (pins HudBuilder.MAX_HUD_QUADS) ----
+
+    /**
+     * Honest reachable worst case, built entirely through the public sim API: max-extent farm,
+     * ACT tool (longest pill label), PUMPKIN seed card (its longer name beats WHEAT's extra icon
+     * quads), GROWING+NEEDS-WATER inspector on a freshly planted dry pumpkin at the far corner —
+     * the only reachable dry state (moisture snaps to 0, so no bar fill quad; timer "7M 0S TO
+     * READY") — and the sell panel open with every crop row + sell-all. Measured 1473 quads when
+     * the cap was raised 1600 -> 2048. (A forced moisture-24 "cue + fill" card measures ~24 more
+     * but is unreachable in play: 100->25 decay takes ~8100s while crops ripen within ~1680s.)
+     */
+    @Test
+    void honestReachableWorstCaseStaysWithinHudBudget() {
+        long now = 30_000L;
+        FarmState farm = new FarmState(64, 64, 12_345_678L);
+        farm.level = 99; // pumpkin needs level 3
+        InputState input = new InputState();
+        input.tool = Tool.ACT;
+        input.crop = CropType.PUMPKIN;
+        input.hasSelection = true;
+        input.selX = 63;
+        input.selZ = 63;
+        input.sellPanelOpen = true;
+        farm.inventory.add(CropType.WHEAT, 4096);
+        farm.inventory.add(CropType.CARROT, 4096);
+        farm.inventory.add(CropType.PUMPKIN, 4096);
+        assertTrue(farm.plow(63, 63));
+        assertTrue(farm.plant(63, 63, CropType.PUMPKIN, now));
+
+        var mesh = assertDoesNotThrow(() -> HudBuilder.build(1280, 720, farm, input, now),
+                "worst-case HUD build must not throw");
+        assertValidHudMesh(mesh);
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
+                "honest worst case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
+        assertEquals(1473, quads,
+                "HUD geometry changed — re-measure the worst case and update this pin"
+                        + " (and MAX_HUD_QUADS headroom)");
+    }
+
+    /**
+     * Absurd long-session numbers on the same structural skeleton: 10-digit coins and 6-digit
+     * stacks grow every count/price/total text. Measured 1589 quads — within 11 of the old 1600
+     * cap (Long-scale text overflowed it outright). Must build cleanly under 2048. (An earlier
+     * direct-field-poke variant measured 1590: plant() deducts the seed cost, turning one coin
+     * '9' into a '3', and this segment font draws '9' with one more rect than '3'.)
+     */
+    @Test
+    void absurdLongSessionNumbersStaysWithinHudBudget() {
+        long now = 30_000L;
+        FarmState farm = new FarmState(64, 64, 9_999_999_999L);
+        farm.level = 99;
+        InputState input = new InputState();
+        input.tool = Tool.ACT;
+        input.crop = CropType.PUMPKIN;
+        input.hasSelection = true;
+        input.selX = 63;
+        input.selZ = 63;
+        input.sellPanelOpen = true;
+        farm.inventory.add(CropType.WHEAT, 999_999L);
+        farm.inventory.add(CropType.CARROT, 999_999L);
+        farm.inventory.add(CropType.PUMPKIN, 999_999L);
+        assertTrue(farm.plow(63, 63));
+        assertTrue(farm.plant(63, 63, CropType.PUMPKIN, now));
+
+        var mesh = assertDoesNotThrow(() -> HudBuilder.build(1280, 720, farm, input, now),
+                "absurd-numbers HUD build must not throw");
+        assertValidHudMesh(mesh);
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
+                "absurd-numbers case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
+        assertEquals(1589, quads,
+                "HUD geometry changed — re-measure the worst case and update this pin"
+                        + " (and MAX_HUD_QUADS headroom)");
+    }
+
+    private static void assertValidHudMesh(FarmMeshBuilder.MeshData mesh) {
+        assertTrue(mesh.vertices().length > 0);
+        assertEquals(0, mesh.vertices().length % (4 * FarmMeshBuilder.VERTEX_FLOATS));
+        assertEquals(0, mesh.indices().length % 6);
+        int maxVert = mesh.vertices().length / FarmMeshBuilder.VERTEX_FLOATS - 1;
+        for (int i : mesh.indices()) {
+            assertTrue(i >= 0 && i <= maxVert, "Index " + i + " out of range [0, " + maxVert + "]");
+        }
     }
 }

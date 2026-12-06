@@ -1,8 +1,10 @@
 package org.chrisgruber.cropfall.client.graphics;
 
 import static org.junit.jupiter.api.Assertions.*;
+import org.chrisgruber.cropfall.client.ui.HudBuilder;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
+import org.chrisgruber.cropfall.common.sim.Plot;
 import org.chrisgruber.cropfall.common.sim.PlotState;
 import org.junit.jupiter.api.Test;
 
@@ -89,6 +91,98 @@ class FarmMeshBuilderTest {
 
         assertTrue(wetColor[0] < dryColor[0]);
         assertTrue(wetColor[1] < dryColor[1]);
+    }
+
+    @Test
+    void soilDarkensContinuouslyWithMoisture() {
+        FarmState farm = new FarmState(2, 2, 500);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+
+        // Fixed nowMillis keeps the growth-stage base tint constant: only moisture varies.
+        float[] prev = null;
+        for (float m : new float[]{0f, 25f, 50f, 75f, FarmState.MOISTURE_MAX}) {
+            p.moisture = m;
+            float[] c = FarmMeshBuilder.groundColor(p, 0L, false);
+            if (prev != null) {
+                for (int i = 0; i < 3; i++) {
+                    assertTrue(c[i] < prev[i],
+                            "soil must darken strictly as moisture rises (m=" + m + ", channel " + i + ")");
+                }
+            }
+            prev = c;
+        }
+
+        // Saturated endpoint reproduces the legacy binary wet-sheen look exactly:
+        // shade = 1 - MOISTURE_WET_DARKEN applied to the dry (jittered) tone.
+        p.moisture = 0f;
+        float[] dry = FarmMeshBuilder.groundColor(p, 0L, false);
+        p.moisture = FarmState.MOISTURE_MAX;
+        float[] wet = FarmMeshBuilder.groundColor(p, 0L, false);
+        for (int i = 0; i < 3; i++) {
+            assertEquals(dry[i] * (1f - FarmMeshBuilder.MOISTURE_WET_DARKEN), wet[i], 1e-6f);
+        }
+    }
+
+    @Test
+    void moistureTintOnlyAppliesToTilledAndGrowingSoil() {
+        FarmState farm = new FarmState(2, 2, 500);
+
+        // GRASS with forced residual moisture renders unchanged: the tint gate excludes grass.
+        Plot grass = farm.plot(1, 1);
+        float[] grassDry = FarmMeshBuilder.groundColor(grass, 0L, false);
+        grass.moisture = FarmState.MOISTURE_MAX;
+        assertArrayEquals(grassDry, FarmMeshBuilder.groundColor(grass, 0L, false));
+
+        // A READY plot freezes its moisture at ripening (decay only runs while GROWING); that
+        // residual must NOT read as wet soil — ripe crops on dark "wet" ground would mislead.
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+        assertTrue(farm.water(0, 0, 0));
+        farm.tick(p.readyAtMillis); // READY transition happens before this tick's decay
+        assertEquals(PlotState.READY, p.state);
+        assertTrue(p.moisture > 0f, "test needs residual moisture on the ripe plot");
+        float[] readyResidual = FarmMeshBuilder.groundColor(p, p.readyAtMillis, false);
+        p.moisture = 0f;
+        assertArrayEquals(readyResidual, FarmMeshBuilder.groundColor(p, p.readyAtMillis, false));
+
+        // WITHERED plots freeze the same residual at ripening: dead crops get no wet tint
+        // either (the gate is PLOWED||GROWING only). Restore the frozen value first — it was
+        // zeroed above for the READY comparison.
+        p.moisture = FarmState.MOISTURE_MAX;
+        farm.tick(p.witherAtMillis);
+        assertEquals(PlotState.WITHERED, p.state);
+        assertTrue(p.moisture > 0f, "test needs residual moisture on the withered plot");
+        float[] witheredResidual = FarmMeshBuilder.groundColor(p, p.witherAtMillis, false);
+        p.moisture = 0f;
+        assertArrayEquals(witheredResidual, FarmMeshBuilder.groundColor(p, p.witherAtMillis, false));
+    }
+
+    @Test
+    void mixedMoistureFieldBuildsDeterministicallyWithoutGeometryChanges() {
+        FarmState farm = new FarmState(4, 4, 500);
+        for (int x = 0; x < 4; x++) {
+            assertTrue(farm.plow(x, 0));
+        }
+        // Vary moisture across tilled plots: dry, partial, saturated.
+        farm.plot(1, 0).moisture = 37.5f;
+        farm.plot(2, 0).moisture = FarmState.MOISTURE_MAX;
+
+        var a = FarmMeshBuilder.build(farm, -1, -1, 5_000L);
+        var b = FarmMeshBuilder.build(farm, -1, -1, 5_000L);
+        assertArrayEquals(a.vertices(), b.vertices());
+        assertArrayEquals(a.indices(), b.indices());
+
+        // Moisture changes color only: quad count must be identical to an all-dry field
+        // with the same tilled layout.
+        FarmState dryFarm = new FarmState(4, 4, 500);
+        for (int x = 0; x < 4; x++) {
+            assertTrue(dryFarm.plow(x, 0));
+        }
+        var dryMesh = FarmMeshBuilder.build(dryFarm, -1, -1, 5_000L);
+        assertEquals(a.vertices().length, dryMesh.vertices().length);
     }
 
     @Test
@@ -192,5 +286,81 @@ class FarmMeshBuilderTest {
         big.tick(readyTime);
         var stressMesh = FarmMeshBuilder.build(big, 0, 0, readyTime);
         assertTrue(stressMesh.vertices().length > 0);
+    }
+
+    /** Fills every EffectManager pool slot so emit() writes its full worst-case quad budget. */
+    private static EffectManager fullyActiveEffects(long nowMillis) {
+        EffectManager effects = new EffectManager();
+        // Each spawnHarvest adds 1 badge + 8 particles; 64 calls saturate both pools (256 / 64).
+        for (int i = 0; i < 64; i++) {
+            effects.spawnHarvest(i * 0.01f, i * 0.02f, 1, 1, nowMillis);
+        }
+        return effects;
+    }
+
+    /**
+     * Absolute worst case: a max-size (64x64) farm fully planted with the heaviest crop geometry
+     * (wheat READY), one selected plot (ring quads) and every effect pool slot active. Must not
+     * overflow the builder's allocation, and must stay within MAX_SCENE_QUADS — the constant
+     * VulkanRenderer sizes its fixed buffers from.
+     */
+    @Test
+    void maxSizeFarmWithFullEffectsStaysWithinSceneBudget() {
+        FarmState farm = new FarmState(FarmState.MAX_FARM_SIZE, FarmState.MAX_FARM_SIZE, 1_000_000);
+        for (int x = 0; x < farm.width; x++) {
+            for (int z = 0; z < farm.depth; z++) {
+                assertTrue(farm.plow(x, z));
+                assertTrue(farm.plant(x, z, CropType.WHEAT, 0));
+            }
+        }
+        long readyTime = farm.plot(0, 0).readyAtMillis + 100; // single tick ripens everything (rule 1)
+        farm.tick(readyTime);
+
+        EffectManager effects = fullyActiveEffects(readyTime);
+        var mesh = FarmMeshBuilder.build(farm, 0, 0, effects, readyTime);
+
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads > 0);
+        assertTrue(quads <= FarmMeshBuilder.MAX_SCENE_QUADS,
+                "scene emitted " + quads + " quads, budget is " + FarmMeshBuilder.MAX_SCENE_QUADS);
+        int maxVert = mesh.vertices().length / FarmMeshBuilder.VERTEX_FLOATS - 1;
+        for (int i : mesh.indices()) {
+            assertTrue(i >= 0 && i <= maxVert, "Index " + i + " out of range");
+        }
+    }
+
+    /**
+     * Regression: the old flat +400 effect slack was below what the pools can write (2240 quads),
+     * so a small farm with saturated effects would throw ArrayIndexOutOfBoundsException mid-frame.
+     * A tiny farm with every pool slot active must build cleanly within the corrected budget.
+     */
+    @Test
+    void tinyFarmWithFullEffectsDoesNotOverflow() {
+        FarmState farm = new FarmState(2, 2, 500);
+        long now = 1_000L;
+        EffectManager effects = fullyActiveEffects(now);
+        var mesh = FarmMeshBuilder.build(farm, 0, 0, effects, now);
+
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads <= FarmMeshBuilder.MAX_SCENE_QUADS);
+        // Sanity: the effect geometry really is in there (skirt + 4 grounds alone would be 5).
+        assertTrue(quads > 1 + EffectManager.EFFECT_QUAD_BUDGET / 2,
+                "expected near-full effect budget in mesh, got " + quads + " quads");
+    }
+
+    /**
+     * Drift guard: VulkanRenderer's fixed buffers are sized from the shared scene+HUD budgets.
+     * The old renderer hardcoded its own per-plot figure (32) that predated the rich crop models;
+     * this assertion fails loudly if either side is ever re-hardcoded smaller than the other.
+     */
+    @Test
+    void vulkanBuffersCoverWorstCaseSceneAndHud() {
+        long worstCaseQuads = FarmMeshBuilder.MAX_SCENE_QUADS + HudBuilder.MAX_HUD_QUADS;
+        long worstCaseVerts = worstCaseQuads * 4L * FarmMeshBuilder.VERTEX_FLOATS * Float.BYTES;
+        long worstCaseIdx = worstCaseQuads * 6L * Integer.BYTES;
+        assertTrue(VulkanRenderer.VERTEX_BUFFER_SIZE >= worstCaseVerts,
+                "vertex buffer " + VulkanRenderer.VERTEX_BUFFER_SIZE + " < worst case " + worstCaseVerts);
+        assertTrue(VulkanRenderer.INDEX_BUFFER_SIZE >= worstCaseIdx,
+                "index buffer " + VulkanRenderer.INDEX_BUFFER_SIZE + " < worst case " + worstCaseIdx);
     }
 }

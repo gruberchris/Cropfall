@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "width": 3,
+  "depth": 2,
+  "coins": 465,
+  "xp": 150,
+  "level": 2,
+  "savedAtMillis": 5000000,
+  "plots": [
+    {
+      "x": 0,
+      "z": 0,
+      "state": "GROWING",
+      "crop": "WHEAT",
+      "plantedAtMillis": 1000000,
+      "watered": true,
+      "readyAtMillis": 1060000,
+      "witherAtMillis": 1360000
+    },
+    {
+      "x": 0,
+      "z": 1,
+      "state": "GRASS",
+      "plantedAtMillis": 0,
+      "watered": false,
+      "readyAtMillis": 0,
+      "witherAtMillis": 0
+    },
+    {
+      "x": 1,
+      "z": 0,
+      "state": "GROWING",
+      "crop": "CARROT",
+      "plantedAtMillis": 1000000,
+      "watered": false,
+      "readyAtMillis": 1180000,
+      "witherAtMillis": 1480000
+    },
+    {
+      "x": 1,
+      "z": 1,
+      "state": "GRASS",
+      "plantedAtMillis": 0,
+      "watered": false,
+      "readyAtMillis": 0,
+      "witherAtMillis": 0
+    },
+    {
+      "x": 2,
+      "z": 0,
+      "state": "GRASS",
+      "plantedAtMillis": 0,
+      "watered": false,
+      "readyAtMillis": 0,
+      "witherAtMillis": 0
+    },
+    {
+      "x": 2,
+      "z": 1,
+      "state": "PLOWED",
+      "plantedAtMillis": 0,
+      "watered": false,
+      "readyAtMillis": 0,
+      "witherAtMillis": 0
+    }
+  ]
+}
