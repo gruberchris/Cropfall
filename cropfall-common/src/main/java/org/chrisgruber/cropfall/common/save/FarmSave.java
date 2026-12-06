@@ -8,6 +8,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import org.chrisgruber.cropfall.common.sim.FarmState;
+import org.chrisgruber.cropfall.common.sim.Plot;
+import org.chrisgruber.cropfall.common.sim.PlotState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -45,7 +47,29 @@ public final class FarmSave {
         // Clamp the offline baseline to nowMillis: a corrupt future-dated savedAtMillis (e.g.
         // Long.MAX_VALUE) must not seed the tick baseline beyond any real clock, which would
         // freeze decay/debt/ripening forever (every live tick would see dt <= 0).
-        farm.applyOfflineProgress(Math.min(data.savedAtMillis, nowMillis), nowMillis);
+        long savedBaseline = Math.min(data.savedAtMillis, nowMillis);
+        farm.applyOfflineProgress(savedBaseline, nowMillis);
+
+        // Offline wither fairness: the 5-minute READY grace must not burn while the player is
+        // away. The offline tick can (a) wither a plot that was READY at save time once its
+        // deadline passed, or (b) ripen a GROWING crop and wither it in the same iteration when
+        // readyAt + grace already lies in the past — both happen with zero chance to harvest.
+        // Any plot that was NOT yet WITHERED in the save and ends up WITHERED after the tick is
+        // restored to READY with its deadline pushed forward by the offline duration, so the
+        // remaining grace survives intact (a crop ripening offline always keeps a full grace).
+        // Plots already WITHERED at save time stay WITHERED: the player saw them that way.
+        long offlineMs = nowMillis - savedBaseline;
+        if (offlineMs > 0 && data.plots != null) {
+            for (SaveData.PlotDto d : data.plots) {
+                if (d.state == PlotState.WITHERED) continue; // already withered in the save
+                Plot p = farm.plot(d.x, d.z);
+                if (p.state == PlotState.WITHERED) {
+                    p.state = PlotState.READY;
+                    p.witherAtMillis += offlineMs;
+                    farm.version++;
+                }
+            }
+        }
         return farm;
     }
 

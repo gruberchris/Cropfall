@@ -177,4 +177,52 @@ class FarmSaveTest {
         FarmState loaded = FarmSave.loadWithBackup(slot, 2_000L);
         assertEquals(300, loaded.coins, "recovered from .bak after a future-version primary");
     }
+
+    @Test
+    void offlineLoadPreservesRemainingWitherGraceOfReadyPlot(@TempDir Path dir) throws Exception {
+        Path slot = dir.resolve("farm.save.json");
+        FarmState farm = new FarmState(2, 2, 100);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+
+        // Ripen on schedule, then save mid-grace with a known remaining window.
+        farm.tick(p.readyAtMillis);
+        assertEquals(PlotState.READY, p.state);
+        long savedAt = p.readyAtMillis + 60_000L; // 60s into the 300s grace
+        long remainingAtSave = p.witherAtMillis - savedAt;
+        assertTrue(remainingAtSave > 0 && remainingAtSave < FarmState.WITHER_GRACE_SECONDS * 1000L);
+        FarmSave.save(farm, slot, savedAt);
+
+        // Return one hour later: the deadline passed while away, but fairness restores the plot
+        // with exactly the grace that was left at save time — no more, no less.
+        long now = savedAt + 3_600_000L;
+        FarmState loaded = FarmSave.loadWithBackup(slot, now);
+        Plot q = loaded.plot(0, 0);
+        assertEquals(PlotState.READY, q.state, "grace must not burn while the player is away");
+        assertEquals(now + remainingAtSave, q.witherAtMillis,
+                "remaining grace at save time must survive the offline jump exactly");
+
+        // And it is harvestable right now — the whole point of the fairness rule.
+        assertEquals(1, loaded.harvest(0, 0, now));
+    }
+
+    @Test
+    void alreadyWitheredPlotStaysWitheredAcrossOfflineLoad(@TempDir Path dir) throws Exception {
+        Path slot = dir.resolve("farm.save.json");
+        FarmState farm = new FarmState(2, 2, 100);
+        farm.plow(0, 0);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        Plot p = farm.plot(0, 0);
+
+        // Let it wither fully BEFORE saving: the player saw a withered plot at save time.
+        farm.tick(p.witherAtMillis + 1_000L);
+        assertEquals(PlotState.WITHERED, p.state);
+        FarmSave.save(farm, slot, p.witherAtMillis + 1_000L);
+
+        // Fairness must not resurrect crops that were already dead in the save.
+        FarmState loaded = FarmSave.loadWithBackup(slot, p.witherAtMillis + 86_400_000L);
+        assertEquals(PlotState.WITHERED, loaded.plot(0, 0).state,
+                "a plot withered at save time stays withered");
+    }
 }

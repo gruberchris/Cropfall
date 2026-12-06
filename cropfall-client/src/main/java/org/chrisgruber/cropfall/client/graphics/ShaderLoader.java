@@ -114,17 +114,22 @@ public final class ShaderLoader {
             float shadowFactor(vec3 worldPos, vec3 N, vec3 L) {
                 vec3 sp = worldPos + N * 0.05;
                 vec4 lc = ubo.lightVP * vec4(sp, 1.0);
-                vec3 p = lc.xyz / lc.w; // ortho: w == 1
-                if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z <= 0.0 || p.z > 1.0) {
+                vec3 p = lc.xyz / lc.w; // ortho: w == 1; NDC in [-1,1]
+                if (p.x < -1.0 || p.x > 1.0 || p.y < -1.0 || p.y > 1.0 || p.z <= 0.0 || p.z > 1.0) {
                     return 1.0; // outside the light map: lit (sky-lit fallback)
                 }
+                // NDC -> texture coordinates. Sampling with raw NDC would read the wrong texels
+                // (the [0,1] quadrant of UV space maps to a different world region), which showed
+                // up as a huge bogus shadow rectangle sweeping the ground with the sun. Pinned by
+                // ShaderLoaderTest's ndcToUvConversion test.
+                vec2 uv = p.xy * 0.5 + 0.5;
                 // 2048 must match ShadowCamera.MAP_SIZE (pinned by ShaderLoaderTest).
                 const float TEXEL = 1.0 / 2048.0;
                 const float BIAS = 0.0012;
                 float sum = 0.0;
                 for (int y = -1; y <= 1; y++) {
                     for (int x = -1; x <= 1; x++) {
-                        float d = texture(shadowMap, p.xy + vec2(float(x), float(y)) * TEXEL).r;
+                        float d = texture(shadowMap, uv + vec2(float(x), float(y)) * TEXEL).r;
                         sum += (p.z - BIAS <= d) ? 1.0 : 0.0;
                     }
                 }
@@ -138,6 +143,7 @@ public final class ShaderLoader {
                     outColor = vec4(srgbToLinear(vColor), 1.0);
                     return;
                 }
+
                 vec3 albedo = srgbToLinear(vColor);
                 vec3 N = normalize(vNormal);
                 vec3 L = normalize(pc.sunDir.xyz);

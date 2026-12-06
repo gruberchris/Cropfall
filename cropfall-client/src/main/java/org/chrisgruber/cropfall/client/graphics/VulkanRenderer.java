@@ -2504,6 +2504,12 @@ public final class VulkanRenderer implements Renderer {
             fbh.put(1f).put(1f).put(1f).put(1f); // ambient 1.0 + w=1: fragment stage passes through
             fbh.put(windSeconds).put(0f).put(0f).put(0f); // sway scale 0: HUD must not move
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hudPipeline);
+            // The dressing and emissive passes above rebind their own VBO/IBO pairs; the HUD's
+            // indices live in the COMBINED buffer at firstIndex=indexCount3D, so the scene pair
+            // must be rebound here or the draw reads past the end of the last-bound (emissive)
+            // index buffer and renders nothing. Regression-pinned by DrawOrderTest.
+            vkCmdBindVertexBuffers(cmd, 0, vb, offsets);
+            vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
             vkCmdPushConstants(cmd, pipelineLayout,
                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, pushHud);
             vkCmdDrawIndexed(cmd, indexCountHud, 1, indexCount3D, 0, 0);

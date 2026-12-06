@@ -5,11 +5,13 @@ import java.util.List;
 import org.chrisgruber.cropfall.client.engine.InputState;
 import org.chrisgruber.cropfall.client.engine.InputState.Tool;
 import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
+import org.chrisgruber.cropfall.common.sim.CropQuality;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.chrisgruber.cropfall.common.sim.Market;
 import org.chrisgruber.cropfall.common.sim.Plot;
 import org.chrisgruber.cropfall.common.sim.PlotState;
+import org.chrisgruber.cropfall.common.sim.Weather;
 
 /**
  * Procedural in-engine 2D HUD builder.
@@ -35,11 +37,12 @@ public final class HudBuilder {
      * <ul>
      *   <li>Honest reachable state — 64x64 farm, coins 12,345,678, level 99, ACT tool + PUMPKIN
      *       seed card, GROWING+NEEDS-WATER inspector at (63,63), sell panel with every crop row —
-     *       emits <b>1473</b> quads.</li>
-     *   <li>Absurd long-session numbers (coins 9,999,999,999 + stacks of 999,999) emit <b>1589</b>:
-     *       within 11 quads of the old cap, and Long-scale text overflowed it outright.</li>
+     *       emits <b>1709</b> quads. (+236 over the pre-weather/fertilizer HUD: weather badge,
+     *       fertilizer buy row + quality-split counts, BAGS chip, FERT tag, longer legend.)</li>
+     *   <li>Absurd long-session numbers (coins 9,999,999,999 + stacks of 999,999) emit <b>1825</b>:
+     *       within 223 quads of the cap. Long-scale text overflowed the old 1600 outright.</li>
      * </ul>
-     * 2048 leaves ~29% headroom (459 quads) over the absurd case. Overflow can no longer surface
+     * 2048 leaves ~11% headroom (223 quads) over the absurd case. Overflow can no longer surface
      * as a raw ArrayIndexOutOfBoundsException: {@link #emitQuad2D} tripwires with exact counts.
      * Public because VulkanRenderer sizes its fixed buffers from this plus
      * {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
@@ -122,9 +125,10 @@ public final class HudBuilder {
      * Full sell-panel geometry for one (screenW, screenH, farm) snapshot. Shared by the painter
      * and {@link #hitTestSellPanel} so pixels and hit regions can never drift apart. Rows exist
      * only for crops with stock, in CropType ordinal order; {@code sellAllY} is -1 when the barn
-     * is empty (no rows, no sell-all row — just the message body).
+     * is empty (no rows, no sell-all row — just the message body). The fertilizer buy row always
+     * exists ({@code buyFertY}): buying supplies is independent of holding produce.
      */
-    record SellPanelLayout(int x, int y, int w, int h, List<SellRow> rows, int sellAllY) {}
+    record SellPanelLayout(int x, int y, int w, int h, List<SellRow> rows, int sellAllY, int buyFertY) {}
 
     /** Computes the panel layout. On very short screens the top clamps at y=58 (below the status bar). */
     static SellPanelLayout sellPanelLayout(int screenW, int screenH, FarmState farm) {
@@ -137,9 +141,9 @@ public final class HudBuilder {
         int contentTop; // first row's y; title bar plus a 2px seam above it
         int h;
         if (held.isEmpty()) {
-            h = SELL_TITLE_H + 56; // message body only
+            h = SELL_TITLE_H + 56 + SELL_ROW_H; // message body + fertilizer buy row
         } else {
-            h = SELL_TITLE_H + 2 + (held.size() + 1) * SELL_ROW_H + SELL_PAD; // rows + sell-all row
+            h = SELL_TITLE_H + 2 + (held.size() + 2) * SELL_ROW_H + SELL_PAD; // rows + sell-all + buy
         }
         int bottom = hotbarStartY(screenH) - 24 /* legend strip */ - SELL_PANEL_GAP;
         int y = Math.max(58, bottom - h);
@@ -149,7 +153,9 @@ public final class HudBuilder {
             rows.add(new SellRow(held.get(i), contentTop + i * SELL_ROW_H));
         }
         int sellAllY = held.isEmpty() ? -1 : contentTop + held.size() * SELL_ROW_H;
-        return new SellPanelLayout(x, y, w, h, rows, sellAllY);
+        // Empty barn: the buy row sits just below the two message lines (which end ~TITLE+40).
+        int buyFertY = held.isEmpty() ? y + SELL_TITLE_H + 46 : sellAllY + SELL_ROW_H;
+        return new SellPanelLayout(x, y, w, h, rows, sellAllY, buyFertY);
     }
 
     /** What a click while the panel is open means. */
@@ -161,7 +167,9 @@ public final class HudBuilder {
         /** On a produce row: sell that crop's whole stack at market price. */
         SELL_CROP,
         /** On the sell-all row: sell everything held. */
-        SELL_ALL
+        SELL_ALL,
+        /** On the fertilizer buy row: purchase one bag at {@link FarmState#FERTILIZER_BAG_PRICE}. */
+        BUY_FERTILIZER
     }
 
     /** Result of {@link #hitTestSellPanel}; {@code crop} is null unless action is SELL_CROP. */
@@ -181,6 +189,9 @@ public final class HudBuilder {
         if (l.sellAllY() >= 0 && my >= l.sellAllY() && my < l.sellAllY() + SELL_ROW_H) {
             return new SellClick(SellClickAction.SELL_ALL, null);
         }
+        if (my >= l.buyFertY() && my < l.buyFertY() + SELL_ROW_H) {
+            return new SellClick(SellClickAction.BUY_FERTILIZER, null);
+        }
         return new SellClick(SellClickAction.DEAD_ZONE, null);
     }
 
@@ -194,7 +205,7 @@ public final class HudBuilder {
         buildTopBar(v, idx, cursor, screenW, screenH, farm, input, nowMillis);
 
         // 2. Bottom-Left: Selected Seed / Crop Selector Card
-        buildSeedCard(v, idx, cursor, screenW, screenH, input);
+        buildSeedCard(v, idx, cursor, screenW, screenH, input, farm);
 
         // 3. Bottom-Center: Hotbar + Quick Controls Legend
         buildHotbarAndControls(v, idx, cursor, screenW, screenH, input, farm);
@@ -277,6 +288,47 @@ public final class HudBuilder {
         int minutes = totalMinutes % 60;
         String timeStr = String.format("%02d:%02d", hours, minutes);
         emitText(v, idx, cursor, timeStr, clockX + 40, barY + 11, 15, 0.90f, 0.92f, 0.95f);
+
+        // --- WEATHER BADGE (between tool pill and clock; skipped when space is tight) ---
+        int weatherW = 170;
+        int weatherX = sw - clockW - 20 - weatherW - 10;
+        if (weatherX >= xpX + xpW + 10 && weatherX >= toolX + toolW + 10) {
+            Weather.State weather = Weather.state(nowMillis);
+            emitRect(v, idx, cursor, weatherX, barY, weatherW, barH, 0.08f, 0.10f, 0.14f);
+            float[] wTint = weatherTint(weather);
+            emitBorder(v, idx, cursor, weatherX, barY, weatherW, barH, 2,
+                    wTint[0] * 0.55f, wTint[1] * 0.55f, wTint[2] * 0.55f);
+            // State glyph: a diamond in the state color (abstract per-state marker, not a sun/moon
+            // clone — the clock panel owns those).
+            emitDiamond(v, idx, cursor, weatherX + 18, barY + 19, 9, wTint[0], wTint[1], wTint[2]);
+            emitDiamond(v, idx, cursor, weatherX + 18, barY + 19, 4, 0.08f, 0.10f, 0.14f);
+            // Line 1: state name in the tint; line 2: countdown to the next change, dimmer.
+            emitText(v, idx, cursor, weather.displayName().toUpperCase(),
+                    weatherX + 34, barY + 6, 12, wTint[0], wTint[1], wTint[2]);
+            String until = formatDuration(Weather.millisUntilNextChange(nowMillis)) + " LEFT";
+            emitText(v, idx, cursor, until, weatherX + 34, barY + 22, 10, 0.65f, 0.72f, 0.82f);
+        }
+    }
+
+    /** Badge tint per weather state: sunny gold, rain blue, drought orange-red, storm violet. */
+    private static float[] weatherTint(Weather.State weather) {
+        return switch (weather) {
+            case SUNNY -> new float[]{1.00f, 0.85f, 0.25f};
+            case RAIN -> new float[]{0.35f, 0.65f, 1.00f};
+            case DROUGHT -> new float[]{0.98f, 0.55f, 0.20f};
+            case STORM -> new float[]{0.72f, 0.55f, 0.95f};
+        };
+    }
+
+    /** Compact duration for the weather countdown: "23H 59M", "42M 5S" or "8S" (never negative). */
+    static String formatDuration(long millis) {
+        long totalSec = Math.max(0, millis + 999) / 1000;
+        long hours = totalSec / 3600;
+        long minutes = (totalSec % 3600) / 60;
+        long seconds = totalSec % 60;
+        if (hours > 0) return hours + "H " + minutes + "M";
+        if (minutes > 0) return minutes + "M " + seconds + "S";
+        return seconds + "S";
     }
 
     private static String activeToolLabel(InputState input) {
@@ -292,7 +344,7 @@ public final class HudBuilder {
     // ---- 2. Bottom-Left: Selected Seed / Crop Selector Card ----
 
     private static void buildSeedCard(float[] v, int[] idx, int[] cursor, int sw, int sh,
-                                      InputState input) {
+                                      InputState input, FarmState farm) {
         int cardX = 20;
         int cardY = hotbarStartY(sh);
         int cardW = 200;
@@ -313,6 +365,15 @@ public final class HudBuilder {
         // Crop Cost & Level Requirement
         String info = "$" + crop.seedCost + " | LVL " + crop.requiredLevel;
         emitText(v, idx, cursor, info, cardX + 12, cardY + 50, 11, 0.75f, 0.82f, 0.90f);
+
+        // Fertilizer bag count: the always-visible supply readout for [F] (buy more in the market
+        // panel [S]). Green when stocked, dim gray at zero — a nudge, not an alarm. Sits between
+        // the cost line (ends ~+98) and the mini icon (starts ~+154); realistic bag counts fit.
+        String bags = "BAGS:" + farm.fertilizerBags;
+        emitText(v, idx, cursor, bags, cardX + 104, cardY + 51, 10,
+                farm.fertilizerBags > 0 ? 0.45f : 0.45f,
+                farm.fertilizerBags > 0 ? 0.90f : 0.50f,
+                farm.fertilizerBags > 0 ? 0.55f : 0.60f);
 
         // Mini preview icon on the right side
         emitMiniCropIcon(v, idx, cursor, crop, cardX + cardW - 32, cardY + 44);
@@ -345,7 +406,7 @@ public final class HudBuilder {
         int startY = hotbarStartY(sh);
 
         // --- Controls Legend Strip (directly above hotbar) ---
-        String legend = "1-5 TOOL | C CROP | TAB SEL | SPACE ACT | H HARVEST ALL | S SELL | E EXPAND";
+        String legend = "1-5 TOOL | C CROP | TAB SEL | SPACE ACT | H HARVEST ALL | S SELL | E EXPAND | F FERTILIZE";
         int legSize = 10;
         int legTw = textWidth(legend, legSize);
         int stripW = Math.max(HOTBAR_TOTAL_W + 40, legTw + 24);
@@ -488,8 +549,16 @@ public final class HudBuilder {
 
                 emitText(v, idx, cursor, cropName, cardX + 12, cardY + 28, 13, 1.0f, 0.88f, 0.25f);
                 String moist = "MOIST " + Math.round(frac * 100) + "%";
-                emitText(v, idx, cursor, moist, cardX + 12 + textWidth(cropName, 13) + 8,
-                        cardY + 28, 13, mr, mg, mb);
+                int moistX = cardX + 12 + textWidth(cropName, 13) + 8;
+                emitText(v, idx, cursor, moist, moistX, cardY + 28, 13, mr, mg, mb);
+
+                // Fertilized cue: this crop will yield HIGH quality at harvest. Small green tag
+                // after the moisture readout (worst case "PUMPKIN MOIST 100% FERT" still fits the
+                // card's inner width). Unfertilized plots get no tag — absence reads as normal.
+                if (plot.fertilized) {
+                    emitText(v, idx, cursor, "FERT", moistX + textWidth(moist, 13) + 6,
+                            cardY + 30, 10, 0.45f, 0.95f, 0.50f);
+                }
 
                 // Moisture bar: dark trough across the card's inner width, tinted fill by level.
                 // Zero moisture emits only the trough (an empty bar reads as bone dry).
@@ -525,9 +594,12 @@ public final class HudBuilder {
                 String cropName = plot.crop != null ? plot.crop.displayName.toUpperCase() : "CROP";
                 emitText(v, idx, cursor, "READY TO HARVEST", cardX + 12, cardY + 28, 13, 1.0f, 0.85f, 0.20f);
                 // Harvest yields produce for the barn, not coins (inventory change): show what the
-                // action actually grants; selling happens through the market panel [S].
-                emitText(v, idx, cursor, "[SPACE] +1 " + cropName, cardX + 12, cardY + 50, 11,
-                        0.95f, 0.95f, 1.0f);
+                // action actually grants; selling happens through the market panel [S]. A fertilized
+                // plot previews its HIGH-quality yield so the bag's payoff is visible pre-harvest.
+                String gain = "[SPACE] +1 " + cropName + (plot.fertilized ? " (HIGH)" : "");
+                emitText(v, idx, cursor, gain, cardX + 12, cardY + 50, 11,
+                        plot.fertilized ? 0.55f : 0.95f, plot.fertilized ? 0.95f : 0.95f,
+                        plot.fertilized ? 0.60f : 1.0f);
             }
             case WITHERED -> {
                 emitText(v, idx, cursor, "WITHERED (DEAD)", cardX + 12, cardY + 28, 13, 0.95f, 0.35f, 0.30f);
@@ -558,11 +630,14 @@ public final class HudBuilder {
                     l.x(), l.y() + SELL_TITLE_H + 8, l.w(), 16, 13, 0.65f, 0.70f, 0.80f);
             emitCenteredText(v, idx, cursor, "[H] HARVEST READY CROPS FIRST",
                     l.x(), l.y() + SELL_TITLE_H + 30, l.w(), 14, 10, 0.45f, 0.55f, 0.68f);
+            // The buy row still shows with an empty barn: supplies are independent of produce.
+            emitFertilizerBuyRow(v, idx, cursor, l, farm);
             return;
         }
 
         for (SellRow row : l.rows()) {
             long count = farm.inventory.count(row.crop());
+            long highCount = farm.inventory.count(row.crop(), CropQuality.HIGH);
             long price = market.priceUnit(row.crop(), nowMillis);
             double mult = market.multiplier(row.crop(), nowMillis);
 
@@ -570,12 +645,14 @@ public final class HudBuilder {
             emitRect(v, idx, cursor, l.x() + 6, row.y(), l.w() - 12, SELL_ROW_H - 2, 0.10f, 0.12f, 0.17f);
             emitMiniCropIcon(v, idx, cursor, row.crop(), l.x() + 22, row.y() + SELL_ROW_H / 2 - 1);
 
-            // Name (gold), stack count, per-unit price tinted by market level, right-aligned total.
+            // Name (gold), stack count with the HIGH-quality split when any is held, per-unit
+            // price tinted by market level, right-aligned quality-aware total. The total comes
+            // from quoteSellHeld — the same computation sell() pays — so the preview never lies.
             String name = row.crop().displayName.toUpperCase();
             int tx = l.x() + 36;
             emitText(v, idx, cursor, name, tx, row.y() + 7, 12, 1.0f, 0.88f, 0.25f);
             tx += textWidth(name, 12) + 8;
-            String countStr = "X" + count;
+            String countStr = highCount > 0 ? "X" + count + " (" + highCount + " HIGH)" : "X" + count;
             emitText(v, idx, cursor, countStr, tx, row.y() + 7, 12, 0.90f, 0.92f, 0.95f);
             tx += textWidth(countStr, 12) + 10;
 
@@ -584,7 +661,7 @@ public final class HudBuilder {
                     : new float[]{0.85f, 0.90f, 0.95f};
             emitText(v, idx, cursor, "$" + price + " EA", tx, row.y() + 7, 12, tint[0], tint[1], tint[2]);
 
-            String totalStr = "$" + (count * price);
+            String totalStr = "$" + farm.quoteSellHeld(row.crop(), nowMillis);
             emitText(v, idx, cursor, totalStr, l.x() + l.w() - 12 - textWidth(totalStr, 12),
                     row.y() + 7, 12, 0.55f, 0.85f, 1.00f);
         }
@@ -592,13 +669,35 @@ public final class HudBuilder {
         // Sell-all row: gold-bordered strip; clicking it sells the whole barn at current prices.
         long sum = 0;
         for (SellRow row : l.rows()) {
-            sum += farm.inventory.count(row.crop()) * market.priceUnit(row.crop(), nowMillis);
+            sum += farm.quoteSellHeld(row.crop(), nowMillis);
         }
         int allY = l.sellAllY();
         emitRect(v, idx, cursor, l.x() + 6, allY, l.w() - 12, SELL_ROW_H - 2, 0.16f, 0.20f, 0.28f);
         emitBorder(v, idx, cursor, l.x() + 6, allY, l.w() - 12, SELL_ROW_H - 2, 1, 0.75f, 0.60f, 0.22f);
         emitCenteredText(v, idx, cursor, "SELL ALL $" + sum,
                 l.x() + 6, allY, l.w() - 12, SELL_ROW_H - 2, 12, 1.0f, 0.85f, 0.30f);
+
+        emitFertilizerBuyRow(v, idx, cursor, l, farm);
+    }
+
+    /**
+     * Fertilizer buy row at the panel's bottom: green-bordered strip, always present (even with an
+     * empty barn — buying supplies is independent of holding produce). Shows the bag price and the
+     * held count; dims to gray-green when coins cannot afford it. Clicking maps to
+     * {@link SellClickAction#BUY_FERTILIZER} via {@link #hitTestSellPanel}.
+     */
+    private static void emitFertilizerBuyRow(float[] v, int[] idx, int[] cursor,
+                                             SellPanelLayout l, FarmState farm) {
+        boolean affordable = farm.coins >= FarmState.FERTILIZER_BAG_PRICE;
+        int y = l.buyFertY();
+        emitRect(v, idx, cursor, l.x() + 6, y, l.w() - 12, SELL_ROW_H - 2, 0.10f, 0.15f, 0.12f);
+        emitBorder(v, idx, cursor, l.x() + 6, y, l.w() - 12, SELL_ROW_H - 2, 1,
+                affordable ? 0.35f : 0.28f, affordable ? 0.75f : 0.34f, affordable ? 0.40f : 0.28f);
+        String label = "BUY FERTILIZER $" + FarmState.FERTILIZER_BAG_PRICE
+                + " | HELD:" + farm.fertilizerBags;
+        emitCenteredText(v, idx, cursor, label,
+                l.x() + 6, y, l.w() - 12, SELL_ROW_H - 2, 12,
+                affordable ? 0.55f : 0.45f, affordable ? 0.95f : 0.50f, affordable ? 0.60f : 0.45f);
     }
 
     // ---- 2D Primitive Emitters ----

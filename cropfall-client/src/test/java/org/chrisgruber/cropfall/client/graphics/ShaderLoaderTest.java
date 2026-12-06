@@ -38,6 +38,25 @@ class ShaderLoaderTest {
                 "fragment shader PCF texel size must match ShadowCamera.MAP_SIZE");
     }
 
+    /**
+     * Regression pin for the bogus-shadow-rectangle bug: the light-space projection yields NDC in
+     * [-1,1], but texture() samples UVs in [0,1]. Sampling with raw NDC read a different world
+     * region's texels — a huge false shadow rectangle swept the ground with the sun. The shader
+     * must (a) bounds-check against [-1,1] and (b) convert NDC -> UV before every tap.
+     */
+    @Test
+    void ndcToUvConversionIsPinned() {
+        String frag = ShaderLoader.FRAG_GLSL;
+        assertTrue(frag.contains("vec2 uv = p.xy * 0.5 + 0.5;"),
+                "shadowFactor must convert NDC to texture coordinates");
+        assertTrue(frag.contains("texture(shadowMap, uv"),
+                "PCF taps must sample through the converted UVs");
+        assertFalse(frag.contains("texture(shadowMap, p.xy"),
+                "raw-NDC shadow sampling regressed (bogus shadow rectangle)");
+        assertTrue(frag.contains("p.x < -1.0 || p.x > 1.0 || p.y < -1.0 || p.y > 1.0"),
+                "bounds check must test the NDC range [-1,1], not [0,1]");
+    }
+
     /** The scene and shadow vertex stages must sway identically or shadows detach from crops. */
     @Test
     void sceneAndShadowShareSwayFormula() {

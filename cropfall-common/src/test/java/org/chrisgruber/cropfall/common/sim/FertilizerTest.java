@@ -183,4 +183,72 @@ class FertilizerTest {
         // Minimum price is 1 coin.
         assertEquals(1, CropQuality.NORMAL.applyToPrice(0));
     }
+
+    @Test
+    void buyFertilizerBagDeductsCoinsAndAddsBag() {
+        FarmState farm = new FarmState(2, 2, 100);
+        long versionBefore = farm.version;
+
+        assertTrue(farm.buyFertilizerBag());
+        assertEquals(100 - FarmState.FERTILIZER_BAG_PRICE, farm.coins);
+        assertEquals(1, farm.fertilizerBags);
+        assertTrue(farm.version > versionBefore, "purchase must bump the change counter");
+
+        // The bought bag is usable end-to-end: fertilize consumes it.
+        assertTrue(farm.plow(0, 0));
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        assertTrue(farm.fertilize(0, 0));
+        assertEquals(0, farm.fertilizerBags);
+
+        // Repeated purchases stack.
+        farm.coins = FarmState.FERTILIZER_BAG_PRICE * 2;
+        assertTrue(farm.buyFertilizerBag());
+        assertTrue(farm.buyFertilizerBag());
+        assertEquals(2, farm.fertilizerBags);
+        assertEquals(0, farm.coins);
+    }
+
+    @Test
+    void buyFertilizerBagFailsCleanlyWithoutCoins() {
+        FarmState farm = new FarmState(2, 2, FarmState.FERTILIZER_BAG_PRICE - 1);
+        long versionBefore = farm.version;
+
+        assertFalse(farm.buyFertilizerBag(), "one coin short must not buy");
+        assertEquals(FarmState.FERTILIZER_BAG_PRICE - 1, farm.coins, "failed purchase changes nothing");
+        assertEquals(0, farm.fertilizerBags);
+        assertEquals(versionBefore, farm.version);
+
+        // Exactly the price succeeds (boundary).
+        farm.coins = FarmState.FERTILIZER_BAG_PRICE;
+        assertTrue(farm.buyFertilizerBag());
+        assertEquals(0, farm.coins);
+        assertEquals(1, farm.fertilizerBags);
+    }
+
+    @Test
+    void quoteSellHeldMatchesActualPayoutWithoutMutating() {
+        FarmState farm = new FarmState(2, 2, 0);
+        long now = 123_456_789L;
+
+        // Empty barn quotes zero.
+        assertEquals(0, farm.quoteSellHeld(CropType.WHEAT, now));
+
+        // Mixed-quality stack: quote must be bit-identical to the actual sellHeld payout.
+        farm.inventory.add(CropType.WHEAT, CropQuality.NORMAL, 3);
+        farm.inventory.add(CropType.WHEAT, CropQuality.HIGH, 1);
+        long coinsBefore = farm.coins;
+        long versionBefore = farm.version;
+
+        long quote = farm.quoteSellHeld(CropType.WHEAT, now);
+        assertEquals(coinsBefore, farm.coins, "quote must not touch coins");
+        assertEquals(versionBefore, farm.version, "quote must not bump the change counter");
+        assertEquals(4, farm.inventory.count(CropType.WHEAT), "quote must not consume produce");
+
+        long payout = farm.sellHeld(CropType.WHEAT, now);
+        assertEquals(payout, quote, "HUD preview must equal the real payout");
+
+        // Quality-aware: one HIGH unit beats four NORMAL units at the same base price.
+        long base = Market.price(CropType.WHEAT, now);
+        assertTrue(quote > 4 * base, "HIGH quality must lift the quote above a plain stack count");
+    }
 }

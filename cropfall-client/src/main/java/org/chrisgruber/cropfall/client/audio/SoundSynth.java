@@ -31,6 +31,7 @@ final class SoundSynth {
             case UI_CLICK -> uiClick();
             case LEVEL_UP -> levelUp();
             case SELL -> sell();
+            case FERTILIZE -> fertilize();
         };
     }
 
@@ -169,6 +170,37 @@ final class SoundSynth {
         coinNote(s, 0, 1568.0, noteMs + 40);
         coinNote(s, ms(noteMs), 2093.0, 150);
         return toSamples(s, n);
+    }
+
+    /**
+     * Fertilizer sprinkle: a soft earthy thump under two short filtered-noise shakers — reads as
+     * "tossing granules on soil", distinct from water's droplets and plant's rustle. ~340 ms.
+     */
+    private static ShortBuffer fertilize() {
+        int n = ms(340);
+        double[] s = new double[n];
+        Random rnd = new Random(11);
+        // Thump: 150 -> 70 Hz sweep with a fast decay (soil being enriched).
+        for (int i = 0; i < n; i++) {
+            double t = (double) i / RATE;
+            double freq = 150 - 80 * Math.min(1.0, t / 0.12);
+            s[i] += Math.sin(2 * Math.PI * freq * t) * Math.exp(-t * 16) * 0.45;
+        }
+        // Two granule shakers: low-passed noise bursts with quick attacks (a "chk-chk" sprinkle).
+        shake(s, rnd, ms(50), 0.8);
+        shake(s, rnd, ms(170), 0.6);
+        return toSamples(s, n);
+    }
+
+    private static void shake(double[] s, Random rnd, int start, double gain) {
+        int end = Math.min(s.length, start + ms(90));
+        double lp = 0;
+        for (int i = start; i < end; i++) {
+            double t = (double) (i - start) / RATE;
+            lp += 0.4 * (rnd.nextDouble() * 2 - 1 - lp); // mild low-pass: granules, not hiss
+            double env = Math.min(1.0, t / 0.006) * Math.exp(-t * 26);
+            s[i] += lp * env * gain;
+        }
     }
 
     /** Short 4-note fanfare: C5-E5-G5-C6. ~620 ms. */
