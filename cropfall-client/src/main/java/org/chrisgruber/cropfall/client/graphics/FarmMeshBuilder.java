@@ -17,24 +17,49 @@ public final class FarmMeshBuilder {
 
     /**
      * Worst-case quads one plot can emit: ground(1) + furrows(3, tilled only) + heaviest crop
-     * geometry (wheat READY = 40) = 44, plus the selection ring's 4 quads on the selected plot
-     * (max 45 there). 48 keeps a small safety margin over all of those.
+     * geometry (wheat READY = 40) = 44, plus the selection ring's 4 quads on the selected plot.
+     * A2 additions stay under this too: hover ring (4, never on the selected plot), moisture pip
+     * (2) and sparkles (2) only appear on GROWING plots whose heaviest crop is wheat stalks+ear
+     * (20 quads): 1 + 3 + 20 + 4 + 4 + 2 + 2 = 36. 48 keeps the safety margin over all of those.
      */
     public static final int QUADS_PER_PLOT = 48;
 
+    /** Pond water ripple stripes emitted per-frame outside the plot budget (A2.7 animated water). */
+    public static final int WATER_QUADS = 3;
+
+    /** Heaviest single crop geometry in quads (wheat READY: 4 stalks x box+tapered head). */
+    private static final int MAX_CROP_QUADS = 40;
+
+    /**
+     * Worst-case quads the harvest-ghost echoes can write: every {@link CropAnim#MAX_GHOSTS} slot
+     * holding a heaviest-crop ghost. Reserved only on frames where ghosts are actually live, but
+     * always counted in {@link #MAX_SCENE_QUADS} so the renderer's fixed buffers cover it.
+     */
+    public static final int GHOST_QUAD_BUDGET = CropAnim.MAX_GHOSTS * MAX_CROP_QUADS;
+
     /**
      * Hard upper bound on scene quads for ANY farm within {@link FarmState#MAX_FARM_SIZE}:
-     * skirt(1) + every plot at {@link #QUADS_PER_PLOT} + the full effect pool budget. VulkanRenderer
+     * skirt(1) + every plot at {@link #QUADS_PER_PLOT} + pond water({@link #WATER_QUADS}) +
+     * harvest ghosts ({@link #GHOST_QUAD_BUDGET}) + the full effect pool budget. VulkanRenderer
      * sizes its fixed vertex/index buffers from this plus {@code HudBuilder.MAX_HUD_QUADS}, so the
      * two can never drift apart — keep emitters within these budgets or the tripwire in
-     * uploadCombinedMesh fires.
+     * uploadCombinedMesh fires. Set dressing lives in its OWN buffers (SetDressingBuilder) and is
+     * deliberately not part of this budget.
      */
-    public static final int MAX_SCENE_QUADS =
-            1 + FarmState.MAX_FARM_SIZE * FarmState.MAX_FARM_SIZE * QUADS_PER_PLOT + EffectManager.EFFECT_QUAD_BUDGET;
+    public static final int MAX_SCENE_QUADS = 1 + FarmState.MAX_FARM_SIZE * FarmState.MAX_FARM_SIZE
+            * QUADS_PER_PLOT + WATER_QUADS + GHOST_QUAD_BUDGET + EffectManager.EFFECT_QUAD_BUDGET;
 
     public record MeshData(float[] vertices, int[] indices) {}
 
     private FarmMeshBuilder() {}
+
+    // ---- A2.8 animation scratch (render-thread only; build() is never called concurrently) ----
+
+    /** Worst-case single-crop geometry buffer: pop/ghost transforms copy through here. */
+    private static final float[] SCRATCH_V = new float[MAX_CROP_QUADS * 4 * VERTEX_FLOATS];
+
+    /** Reused synthetic plot for ghost echoes (READY branches read only crop + cx/cz). */
+    private static final Plot GHOST_PLOT = new Plot(0, 0);
 
     public static float centerX(FarmState farm, int x) {
         return (x - (farm.width - 1) / 2f) * PITCH;
@@ -53,15 +78,31 @@ public final class FarmMeshBuilder {
     }
 
     public static MeshData build(FarmState farm, int selX, int selZ, long nowMillis) {
-        return build(farm, selX, selZ, null, nowMillis);
+        return build(farm, selX, selZ, -1, -1, null, null, nowMillis);
     }
 
     public static MeshData build(FarmState farm, int selX, int selZ, EffectManager effects, long nowMillis) {
+        return build(farm, selX, selZ, -1, -1, effects, null, nowMillis);
+    }
+
+    /**
+     * Full scene build. hoverX/hoverZ mark the plot under the cursor (-1 = none; a hover ring is
+     * drawn on it unless it is also the selected plot). ghosts are the live harvest echoes from
+     * {@link CropAnim} (null/empty = none). Everything else is as before.
+     */
+    public static MeshData build(FarmState farm, int selX, int selZ, int hoverX, int hoverZ,
+                                 EffectManager effects, java.util.List<CropAnim.Ghost> ghosts,
+                                 long nowMillis) {
         int n = farm.width * farm.depth;
         // Per plot worst case: QUADS_PER_PLOT (ground + furrows + heaviest crop + selection ring).
         // Effects reserve the full pool budget only when an emitter is attached — the old flat +400
         // slack was below what 256 particles + 64 badges can actually write (see EFFECT_QUAD_BUDGET).
-        int maxQuads = 1 + n * QUADS_PER_PLOT + (effects != null ? EffectManager.EFFECT_QUAD_BUDGET : 0);
+        // Ghosts reserve their budget only on frames where echoes are live (the common case pays
+        // nothing); MAX_SCENE_QUADS always counts them so the renderer buffers stay correct.
+        boolean ghostsLive = ghosts != null && !ghosts.isEmpty();
+        int maxQuads = 1 + n * QUADS_PER_PLOT + WATER_QUADS
+                + (ghostsLive ? GHOST_QUAD_BUDGET : 0)
+                + (effects != null ? EffectManager.EFFECT_QUAD_BUDGET : 0);
         float[] v = new float[maxQuads * 4 * VERTEX_FLOATS];
         int[] idx = new int[maxQuads * 6];
         int[] cursor = {0, 0}; // [vertex-float cursor, index cursor]
@@ -75,7 +116,8 @@ public final class FarmMeshBuilder {
                 Plot p = farm.plots[x][z];
                 float cx = centerX(farm, x);
                 float cz = centerZ(farm, z);
-                float[] rgb = groundColor(p, nowMillis, x == selX && z == selZ);
+                boolean selected = x == selX && z == selZ;
+                float[] rgb = groundColor(p, nowMillis, selected);
                 emitFlatQuad(v, idx, cursor, cx - PLOT_SIZE / 2, 0f, cz - PLOT_SIZE / 2,
                         PLOT_SIZE, PLOT_SIZE, rgb[0], rgb[1], rgb[2], 0f, 1f, 0f);
 
@@ -83,14 +125,41 @@ public final class FarmMeshBuilder {
                     emitFurrows(v, idx, cursor, cx, cz, rgb);
                 }
 
-                if (x == selX && z == selZ) {
+                // A2.9 hover highlight: soft steady ring on the plot under the cursor, never on
+                // the selected plot (the selection pulse owns that one).
+                if (x == hoverX && z == hoverZ && !selected) {
+                    emitHoverRing(v, idx, cursor, cx, cz);
+                }
+
+                if (selected) {
                     emitSelectionRing(v, idx, cursor, cx, cz, nowMillis);
                 }
 
+                // A2.10 hydration readability: moisture pip + wet sparkles on growing crops.
+                if (p.state == PlotState.GROWING && p.crop != null) {
+                    emitMoisturePip(v, idx, cursor, p, cx, cz);
+                    emitSparkles(v, idx, cursor, p, cx, cz, nowMillis);
+                }
+
                 if (p.crop != null && (p.state == PlotState.GROWING || p.state == PlotState.READY || p.state == PlotState.WITHERED)) {
-                    emitCrop3D(v, idx, cursor, p, cx, cz, nowMillis);
+                    // A2.8: plant/ripen pops scale the crop through a scratch-buffer transform;
+                    // outside a pop window the geometry is emitted directly as before.
+                    float[] pop = cropPopScale(p, nowMillis);
+                    if (pop != null) {
+                        emitCropScaled(v, idx, cursor, p, cx, cz, nowMillis, pop[0], pop[1]);
+                    } else {
+                        emitCrop3D(v, idx, cursor, p, cx, cz, nowMillis);
+                    }
                 }
             }
+        }
+
+        // A2.7: animated pond water ripple stripes over the static dressing-buffer water base.
+        emitPondWater(v, idx, cursor, farm, nowMillis);
+
+        // A2.8: harvest ghosts — squashing echoes of crops collected since the last frame.
+        if (ghostsLive) {
+            emitGhosts(v, idx, cursor, ghosts, nowMillis);
         }
 
         if (effects != null) {
@@ -374,6 +443,170 @@ public final class FarmMeshBuilder {
         emitFlatQuad(v, idx, cursor, cx - half, y, cz - half + t, t, half * 2f - 2f * t, r, g, b, 0f, 1f, 0f);
         emitFlatQuad(v, idx, cursor, cx + half - t, y, cz - half + t, t, half * 2f - 2f * t, r, g, b, 0f, 1f, 0f);
     }
+
+    // ---- A2.9 hover highlight ----
+
+    /** Soft steady pale-green outline on the hovered plot (the selection ring owns the pulse). */
+    private static void emitHoverRing(float[] v, int[] idx, int[] cursor, float cx, float cz) {
+        float r = 0.55f;
+        float g = 0.80f;
+        float b = 0.55f;
+        float y = 0.011f; // just under the selection ring's height: they never share a plot anyway
+        float half = PLOT_SIZE / 2f - 0.02f; // inside the plot edge, distinct from the selection hug
+        float t = 0.045f;
+
+        emitFlatQuad(v, idx, cursor, cx - half, y, cz - half, half * 2f, t, r, g, b, 0f, 1f, 0f);
+        emitFlatQuad(v, idx, cursor, cx - half, y, cz + half - t, half * 2f, t, r, g, b, 0f, 1f, 0f);
+        emitFlatQuad(v, idx, cursor, cx - half, y, cz - half + t, t, half * 2f - 2f * t, r, g, b, 0f, 1f, 0f);
+        emitFlatQuad(v, idx, cursor, cx + half - t, y, cz - half + t, t, half * 2f - 2f * t, r, g, b, 0f, 1f, 0f);
+    }
+
+    // ---- A2.10 moisture readability ----
+
+    /** Soil moisture (0..MOISTURE_MAX) at which wet sparkles start twinkling. */
+    static final float SPARKLE_MIN_MOISTURE = 55f;
+    /** Floating pip height above the plot center — clears the tallest growing crop (~0.65). */
+    private static final float PIP_Y = 0.75f;
+
+    /** Pip fill color: dry tan lerps to wet blue with the moisture fraction (0..1). */
+    static float[] moisturePipColor(float wet) {
+        return new float[]{
+                0.76f + (0.35f - 0.76f) * wet,
+                0.66f + (0.62f - 0.66f) * wet,
+                0.42f + (0.95f - 0.42f) * wet};
+    }
+
+    /** Pip fill width grows with moisture so the level reads by size as well as color. */
+    static float moisturePipWidth(float wet) {
+        return 0.10f + 0.18f * wet;
+    }
+
+    /** Small floating gauge above a growing crop: dark border quad + moisture-colored fill. */
+    private static void emitMoisturePip(float[] v, int[] idx, int[] cursor, Plot p, float cx, float cz) {
+        if (p.moisture <= 0f) return; // dry soil shows no pip; the darkened soil tone reads as dry
+        float wet = Math.min(1f, Math.max(0f, p.moisture / FarmState.MOISTURE_MAX));
+        float w = moisturePipWidth(wet);
+        emitFlatQuad(v, idx, cursor, cx - (w + 0.05f) / 2f, PIP_Y, cz - (w + 0.05f) / 2f,
+                w + 0.05f, w + 0.05f, 0.10f, 0.11f, 0.13f, 0f, 1f, 0f);
+        float[] c = moisturePipColor(wet);
+        emitFlatQuad(v, idx, cursor, cx - w / 2f, PIP_Y + 0.003f, cz - w / 2f, w, w,
+                c[0], c[1], c[2], 0f, 1f, 0f);
+    }
+
+    /** Two twinkling glints on saturated soil so watering reads at a glance. */
+    private static void emitSparkles(float[] v, int[] idx, int[] cursor, Plot p, float cx, float cz, long nowMillis) {
+        if (p.moisture < SPARKLE_MIN_MOISTURE) return;
+        for (int k = 0; k < 2; k++) {
+            // Placement is a pure function of the plot: stable across frames, no flicker.
+            float ox = (hash01(p.x, p.z, k, 1) * 2f - 1f) * 0.34f;
+            float oz = (hash01(p.x, p.z, k, 2) * 2f - 1f) * 0.34f;
+            float phase = hash01(p.x, p.z, k, 3) * (float) (2 * Math.PI);
+            float tw = 0.5f + 0.5f * (float) Math.sin(nowMillis * 0.004f + phase);
+            float bright = 0.35f + 0.65f * tw * tw;
+            float s = 0.035f;
+            emitFlatQuad(v, idx, cursor, cx + ox - s / 2f, 0.02f, cz + oz - s / 2f, s, s,
+                    0.75f * bright + 0.20f, 0.85f * bright + 0.15f, bright, 0f, 1f, 0f);
+        }
+    }
+
+    /** Deterministic per-(plot, slot, channel) hash in [0,1). */
+    static float hash01(int x, int z, int slot, int channel) {
+        int h = x * 0x27d4eb2d ^ z * 0x165667b1 ^ slot * 0x9e3779b9 ^ channel * 0x85ebca6b;
+        h ^= h >>> 13;
+        h *= 0x5bd1e995;
+        h ^= h >>> 15;
+        return (h & 0x7fffffff) / (float) 0x7fffffff;
+    }
+
+    // ---- A2.7 animated pond water ----
+
+    /**
+     * Ripple stripes sliding over the static water base in the dressing buffer: three bright bands
+     * whose offsets and brightness drift with time. Kept inside the rim so they never cross it.
+     */
+    private static void emitPondWater(float[] v, int[] idx, int[] cursor, FarmState farm, long nowMillis) {
+        SetDressingBuilder.PondRect pond = SetDressingBuilder.pondRect(farm);
+        float inner = pond.half() - 0.35f;
+        for (int i = 0; i < WATER_QUADS; i++) {
+            float phase = nowMillis * 0.0013f + i * 2.4f;
+            float zOff = (float) Math.sin(phase) * inner * 0.55f;
+            float bright = 0.72f + 0.28f * (float) Math.sin(phase * 1.7f + i * 1.3f);
+            float w = inner * 2f * (0.60f + 0.15f * i);
+            float th = 0.09f + 0.03f * i;
+            emitFlatQuad(v, idx, cursor, pond.cx() - w / 2f, -0.028f, pond.cz() + zOff - th / 2f,
+                    w, th, 0.40f * bright + 0.08f, 0.62f * bright + 0.10f, 0.90f * bright, 0f, 1f, 0f);
+        }
+    }
+
+    // ---- A2.8 crop pops and harvest ghosts ----
+
+    /**
+     * Pop scale for a plot's live crop at nowMillis: plant bounce right after planting, ripen
+     * bounce right after ripening (both derived from persisted timestamps — no client state), or
+     * null when the plot is outside every pop window.
+     */
+    static float[] cropPopScale(Plot p, long nowMillis) {
+        if (p.crop == null) return null;
+        if (p.state == PlotState.GROWING) return CropAnim.plantPop(nowMillis - p.plantedAtMillis);
+        if (p.state == PlotState.READY) return CropAnim.ripenPop(nowMillis - p.readyAtMillis);
+        return null;
+    }
+
+    /** Harvest ghosts: each live echo renders its crop's ripe geometry squashed by {@link CropAnim}. */
+    private static void emitGhosts(float[] v, int[] idx, int[] cursor,
+                                   java.util.List<CropAnim.Ghost> ghosts, long nowMillis) {
+        for (CropAnim.Ghost g : ghosts) {
+            float t = (nowMillis - g.startMillis()) / (float) CropAnim.GHOST_MS;
+            float[] s = CropAnim.ghostScale(t);
+            if (s == null) continue; // expired or not yet started
+            GHOST_PLOT.crop = g.crop();
+            GHOST_PLOT.state = PlotState.READY; // echoes always show the ripe geometry
+            emitCropScaled(v, idx, cursor, GHOST_PLOT, g.cx(), g.cz(), nowMillis, s[0], s[1]);
+        }
+    }
+
+    /**
+     * Emits a crop's geometry scaled around its plot center: built into the scratch buffer first,
+     * then copied out with x/z scaled about (cx, cz) and y scaled from the ground. Normals are left
+     * untransformed — during a few-hundred-millisecond bounce the lighting error is invisible.
+     */
+    private static void emitCropScaled(float[] v, int[] idx, int[] cursor, Plot p, float cx, float cz,
+                                       long nowMillis, float sXZ, float sY) {
+        int[] sc = {0, 0};
+        emitCrop3D(SCRATCH_V, SCRATCH_I, sc, p, cx, cz, nowMillis);
+        if (sc[0] > SCRATCH_V.length) {
+            throw new IllegalStateException("crop geometry exceeds scratch budget: " + sc[0]
+                    + "/" + SCRATCH_V.length + " floats");
+        }
+        int quads = sc[0] / (4 * VERTEX_FLOATS);
+        for (int q = 0; q < quads; q++) {
+            if (cursor[0] + 4 * VERTEX_FLOATS > v.length || cursor[1] + 6 > idx.length) {
+                throw new IllegalStateException("scaled crop exceeds scene buffer capacity");
+            }
+            for (int k = 0; k < 4; k++) {
+                int so = q * 4 * VERTEX_FLOATS + k * VERTEX_FLOATS;
+                float x = cx + (SCRATCH_V[so] - cx) * sXZ;
+                float y = SCRATCH_V[so + 1] * sY;
+                float z = cz + (SCRATCH_V[so + 2] - cz) * sXZ;
+                putVert(v, cursor[0] + k * VERTEX_FLOATS, x, y, z,
+                        SCRATCH_V[so + 3], SCRATCH_V[so + 4], SCRATCH_V[so + 5],
+                        SCRATCH_V[so + 6], SCRATCH_V[so + 7], SCRATCH_V[so + 8]);
+            }
+            int base = cursor[0] / VERTEX_FLOATS;
+            int ic = cursor[1];
+            idx[ic] = base;
+            idx[ic + 1] = base + 1;
+            idx[ic + 2] = base + 2;
+            idx[ic + 3] = base + 2;
+            idx[ic + 4] = base + 1;
+            idx[ic + 5] = base + 3;
+            cursor[0] += 4 * VERTEX_FLOATS;
+            cursor[1] += 6;
+        }
+    }
+
+    /** Index scratch for {@link #emitCropScaled} (indices are regenerated, only the floats matter). */
+    private static final int[] SCRATCH_I = new int[MAX_CROP_QUADS * 6];
 
     /** Emits a flat horizontal quad on the X-Z plane at height y. */
     private static void emitFlatQuad(float[] v, int[] idx, int[] cursor,
