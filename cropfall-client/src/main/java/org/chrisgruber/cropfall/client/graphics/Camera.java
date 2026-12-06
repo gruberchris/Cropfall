@@ -10,6 +10,15 @@ public final class Camera {
     /** Snap to the target once within this epsilon so the glide settles exactly (no sub-pixel drift). */
     private static final float SNAP_EPSILON = 1e-3f;
 
+    /** A3.11 idle drift: seconds without any orbit/zoom input before the camera slowly pans itself. */
+    static final float IDLE_DRIFT_DELAY_S = 6f;
+    /** Idle drift speed in degrees per second — gentle enough to read as "the farm is breathing". */
+    static final float DRIFT_DEG_PER_SEC = 1.5f;
+    /** A3.11 shake: total duration of one trigger; amplitude eases quadratically to exactly zero. */
+    static final float SHAKE_DURATION_S = 0.45f;
+    /** Shake magnitude clamp so stacked triggers can never throw the camera around. */
+    static final float MAX_SHAKE_MAGNITUDE = 0.5f;
+
     // Current (rendered) state, exponentially smoothed toward the targets by update(dt).
     private float yawDeg = 35f;
     private float pitchDeg = 52f;
@@ -20,20 +29,45 @@ public final class Camera {
     private float targetDistance = 26f;
     private final Vector3f target = new Vector3f(0, 0, 0);
 
+    // A3.11 feel state, all driven by accumulated dt (no wall clock — deterministic in tests).
+    /** Seconds since the last orbit/zoom input; drives the idle drift gate. */
+    private float timeSinceInputS = 0f;
+    /** Shake timer in seconds; negative means no shake active. */
+    private float shakeElapsedS = -1f;
+    private float shakeMagnitude = 0f;
+
     public void orbit(float dyawDeg, float dpitchDeg) {
+        timeSinceInputS = 0f; // any input pauses the idle drift immediately
         targetYawDeg += dyawDeg;
         targetPitchDeg = Math.max(15f, Math.min(85f, targetPitchDeg + dpitchDeg));
     }
 
     public void zoom(float factor) {
+        timeSinceInputS = 0f;
         // Max 140 (not the old 60): a MAX_FARM_SIZE farm spans ~70 world units plus skirt, and
         // only a full zoom-out frames it whole. Far plane is 200, so eye+corner stays in range.
         targetDistance = Math.max(8f, Math.min(140f, targetDistance * factor));
     }
 
+    /**
+     * Triggers a decaying positional shake (A3.11: harvest-all, level-up). Re-triggering restarts
+     * the envelope; magnitude is clamped to {@link #MAX_SHAKE_MAGNITUDE} world units. The offset
+     * translates eye AND look-at target together, so the view's rotation — and therefore picking —
+     * stays consistent with what is drawn.
+     */
+    public void triggerShake(float magnitude) {
+        shakeMagnitude = Math.min(Math.abs(magnitude), MAX_SHAKE_MAGNITUDE);
+        shakeElapsedS = 0f;
+    }
+
     /** Eases the current state toward the targets; call once per frame with a clamped dt. */
     public void update(float dt) {
         if (!(dt > 0f)) return; // ignore zero/negative/NaN steps
+        timeSinceInputS += dt;
+        if (timeSinceInputS > IDLE_DRIFT_DELAY_S) {
+            // Drift moves the TARGET, so the smoothed current state glides into and out of it.
+            targetYawDeg += DRIFT_DEG_PER_SEC * dt;
+        }
         float k = 1f - (float) Math.exp(-dt * SMOOTHING);
         yawDeg += (targetYawDeg - yawDeg) * k;
         pitchDeg += (targetPitchDeg - pitchDeg) * k;
@@ -41,6 +75,13 @@ public final class Camera {
         if (Math.abs(targetYawDeg - yawDeg) < SNAP_EPSILON) yawDeg = targetYawDeg;
         if (Math.abs(targetPitchDeg - pitchDeg) < SNAP_EPSILON) pitchDeg = targetPitchDeg;
         if (Math.abs(targetDistance - distance) < SNAP_EPSILON) distance = targetDistance;
+        if (shakeElapsedS >= 0) {
+            shakeElapsedS += dt;
+            if (shakeElapsedS >= SHAKE_DURATION_S) {
+                shakeElapsedS = -1f; // settle on exactly zero offset, no residual jitter
+                shakeMagnitude = 0f;
+            }
+        }
     }
 
     public void reset() {
@@ -51,11 +92,34 @@ public final class Camera {
         targetPitchDeg = 52f;
         targetDistance = 26f;
         target.set(0, 0, 0);
+        timeSinceInputS = 0f;
+        shakeElapsedS = -1f;
+        shakeMagnitude = 0f;
+    }
+
+    /**
+     * Current shake translation in world units (all zeros when no shake is active). Amplitude
+     * eases quadratically to exactly zero over {@link #SHAKE_DURATION_S}; the three sine terms
+     * run at incommensurate frequencies so the motion reads as a rattle, not a wobble.
+     */
+    public float[] shakeOffset() {
+        if (shakeElapsedS < 0f) return new float[]{0f, 0f, 0f};
+        float t = Math.min(1f, shakeElapsedS / SHAKE_DURATION_S);
+        float amp = shakeMagnitude * (1f - t) * (1f - t);
+        return new float[]{
+                amp * (float) Math.sin(shakeElapsedS * 57.0),
+                amp * 0.6f * (float) Math.sin(shakeElapsedS * 83.0 + 1.7),
+                amp * (float) Math.cos(shakeElapsedS * 71.0),
+        };
     }
 
     // Current-state accessors (package-private for tests).
     float yawDeg() {
         return yawDeg;
+    }
+
+    float targetYawDeg() {
+        return targetYawDeg;
     }
 
     float pitchDeg() {
@@ -69,14 +133,19 @@ public final class Camera {
     public Vector3f eye() {
         double yaw = Math.toRadians(yawDeg);
         double pitch = Math.toRadians(pitchDeg);
-        float x = target.x + distance * (float) (Math.cos(pitch) * Math.sin(yaw));
-        float y = target.y + distance * (float) Math.sin(pitch);
-        float z = target.z + distance * (float) (Math.cos(pitch) * Math.cos(yaw));
+        float[] sh = shakeOffset();
+        float x = target.x + sh[0] + distance * (float) (Math.cos(pitch) * Math.sin(yaw));
+        float y = target.y + sh[1] + distance * (float) Math.sin(pitch);
+        float z = target.z + sh[2] + distance * (float) (Math.cos(pitch) * Math.cos(yaw));
         return new Vector3f(x, y, z);
     }
 
     public Matrix4f view() {
-        return new Matrix4f().lookAt(eye(), target, new Vector3f(0, 1, 0));
+        // Shake translates the look-at target by the SAME offset as eye(): a pure translation of
+        // the whole view, so its rotation (and every pick ray derived from it) is shake-invariant.
+        float[] sh = shakeOffset();
+        Vector3f shakenTarget = new Vector3f(target.x + sh[0], target.y + sh[1], target.z + sh[2]);
+        return new Matrix4f().lookAt(eye(), shakenTarget, new Vector3f(0, 1, 0));
     }
 
     /** Vulkan-style projection: zero-to-one depth + Y flip. Cull mode is NONE so winding is irrelevant. */

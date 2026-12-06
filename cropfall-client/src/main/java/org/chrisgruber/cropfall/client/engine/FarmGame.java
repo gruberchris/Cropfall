@@ -538,6 +538,7 @@ public final class FarmGame {
             if (successSound != null) sound.play(successSound);
             if (successSound == SoundId.HARVEST && farm.level > levelBefore) {
                 sound.play(SoundId.LEVEL_UP);
+                camera.triggerShake(0.4f); // A3.11: level-up kick
             }
             updateTitle();
         } else {
@@ -561,8 +562,10 @@ public final class FarmGame {
         if (total > 0) {
             // One pooled source per play call, so this never cuts off other active sounds.
             sound.play(SoundId.HARVEST);
+            camera.triggerShake(0.28f); // A3.11: harvest-all kick
             if (farm.level > levelBefore) {
                 sound.play(SoundId.LEVEL_UP);
+                camera.triggerShake(0.4f); // stronger kick wins when both fire
             }
             log.info("harvest-all: +{} coins", total);
         }
