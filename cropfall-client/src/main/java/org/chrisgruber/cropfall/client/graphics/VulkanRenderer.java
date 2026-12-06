@@ -338,9 +338,6 @@ public final class VulkanRenderer implements Renderer {
     private int indexCount = 0;
     private int indexCount3D = 0;
     private int indexCountHud = 0;
-    private long lastMeshVersion = -1;
-    private int lastSelX = Integer.MIN_VALUE;
-    private int lastSelZ = Integer.MIN_VALUE;
 
     private long commandPool = NULL;
     private VkCommandBuffer[] commandBuffers = new VkCommandBuffer[0];
@@ -1410,9 +1407,10 @@ public final class VulkanRenderer implements Renderer {
         int totalIndices = i3D.length + iHud.length;
 
         // Tripwire: the fixed buffers are sized from FarmMeshBuilder.MAX_SCENE_QUADS +
-        // HudBuilder.MAX_HUD_QUADS, and neither builder's emitters bounds-check. A breach means a
-        // budget constant drifted from what the emitters actually write — fail loudly with exact
-        // numbers instead of mapping memory past the allocation (UB) or crashing mid-frame.
+        // HudBuilder.MAX_HUD_QUADS; FarmMeshBuilder's emitters don't bounds-check (HudBuilder's do,
+        // in emitQuad2D). A breach means a budget constant drifted from what the emitters actually
+        // write — fail loudly with exact numbers instead of mapping memory past the allocation
+        // (UB) or crashing mid-frame.
         long vBytes = (long) totalVertFloats * Float.BYTES;
         long iBytes = (long) totalIndices * Integer.BYTES;
         if (vBytes > VERTEX_BUFFER_SIZE || iBytes > INDEX_BUFFER_SIZE) {

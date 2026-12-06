@@ -520,7 +520,15 @@ public final class FarmGame {
             log.info("expansion refused: next ring costs {} coins, have {}", cost, farm.coins);
             return;
         }
-        farm.expand(); // re-checked internally; cannot fail between the two checks (single-threaded input)
+        boolean expanded = farm.expand(); // re-checked internally; cannot fail between the two checks (single-threaded input)
+        if (expanded && input.hasSelection) {
+            // expand() re-indexes every plot +1 per axis into a new grid; shift the selection by
+            // the same offset so the highlight stays on the same physical tile. With nothing
+            // selected (hasSelection == false) the stale selX/selZ are never read as valid —
+            // every consumer gates on hasSelection or bounds — so they stay untouched.
+            input.selX++;
+            input.selZ++;
+        }
         sound.play(SoundId.SELL);
         log.info("expanded farm to {}x{} for {} coins", farm.width, farm.depth, cost);
     }

@@ -329,6 +329,82 @@ class HudBuilderTest {
         assertValidHudMesh(laterMesh);
     }
 
+    // ---- Worst-case HUD saturation (pins HudBuilder.MAX_HUD_QUADS) ----
+
+    /**
+     * Honest reachable worst case, built entirely through the public sim API: max-extent farm,
+     * ACT tool (longest pill label), PUMPKIN seed card (its longer name beats WHEAT's extra icon
+     * quads), GROWING+NEEDS-WATER inspector on a freshly planted dry pumpkin at the far corner —
+     * the only reachable dry state (moisture snaps to 0, so no bar fill quad; timer "7M 0S TO
+     * READY") — and the sell panel open with every crop row + sell-all. Measured 1473 quads when
+     * the cap was raised 1600 -> 2048. (A forced moisture-24 "cue + fill" card measures ~24 more
+     * but is unreachable in play: 100->25 decay takes ~8100s while crops ripen within ~1680s.)
+     */
+    @Test
+    void honestReachableWorstCaseStaysWithinHudBudget() {
+        long now = 30_000L;
+        FarmState farm = new FarmState(64, 64, 12_345_678L);
+        farm.level = 99; // pumpkin needs level 3
+        InputState input = new InputState();
+        input.tool = Tool.ACT;
+        input.crop = CropType.PUMPKIN;
+        input.hasSelection = true;
+        input.selX = 63;
+        input.selZ = 63;
+        input.sellPanelOpen = true;
+        farm.inventory.add(CropType.WHEAT, 4096);
+        farm.inventory.add(CropType.CARROT, 4096);
+        farm.inventory.add(CropType.PUMPKIN, 4096);
+        assertTrue(farm.plow(63, 63));
+        assertTrue(farm.plant(63, 63, CropType.PUMPKIN, now));
+
+        var mesh = assertDoesNotThrow(() -> HudBuilder.build(1280, 720, farm, input, now),
+                "worst-case HUD build must not throw");
+        assertValidHudMesh(mesh);
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
+                "honest worst case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
+        assertEquals(1473, quads,
+                "HUD geometry changed — re-measure the worst case and update this pin"
+                        + " (and MAX_HUD_QUADS headroom)");
+    }
+
+    /**
+     * Absurd long-session numbers on the same structural skeleton: 10-digit coins and 6-digit
+     * stacks grow every count/price/total text. Measured 1589 quads — within 11 of the old 1600
+     * cap (Long-scale text overflowed it outright). Must build cleanly under 2048. (An earlier
+     * direct-field-poke variant measured 1590: plant() deducts the seed cost, turning one coin
+     * '9' into a '3', and this segment font draws '9' with one more rect than '3'.)
+     */
+    @Test
+    void absurdLongSessionNumbersStaysWithinHudBudget() {
+        long now = 30_000L;
+        FarmState farm = new FarmState(64, 64, 9_999_999_999L);
+        farm.level = 99;
+        InputState input = new InputState();
+        input.tool = Tool.ACT;
+        input.crop = CropType.PUMPKIN;
+        input.hasSelection = true;
+        input.selX = 63;
+        input.selZ = 63;
+        input.sellPanelOpen = true;
+        farm.inventory.add(CropType.WHEAT, 999_999L);
+        farm.inventory.add(CropType.CARROT, 999_999L);
+        farm.inventory.add(CropType.PUMPKIN, 999_999L);
+        assertTrue(farm.plow(63, 63));
+        assertTrue(farm.plant(63, 63, CropType.PUMPKIN, now));
+
+        var mesh = assertDoesNotThrow(() -> HudBuilder.build(1280, 720, farm, input, now),
+                "absurd-numbers HUD build must not throw");
+        assertValidHudMesh(mesh);
+        int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
+        assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
+                "absurd-numbers case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
+        assertEquals(1589, quads,
+                "HUD geometry changed — re-measure the worst case and update this pin"
+                        + " (and MAX_HUD_QUADS headroom)");
+    }
+
     private static void assertValidHudMesh(FarmMeshBuilder.MeshData mesh) {
         assertTrue(mesh.vertices().length > 0);
         assertEquals(0, mesh.vertices().length % (4 * FarmMeshBuilder.VERTEX_FLOATS));

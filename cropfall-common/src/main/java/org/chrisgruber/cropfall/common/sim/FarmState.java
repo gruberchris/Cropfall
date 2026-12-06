@@ -61,7 +61,13 @@ public final class FarmState {
     public int level = 1;
     /** Harvest produce lives here until sold. Persisted in save v2 (see {@code SaveData}). */
     public final Inventory inventory = new Inventory();
-    /** Bumped on every visual change; renderer rebuilds mesh when this differs. Not serialized. */
+    /**
+     * Monotonic counter bumped by every state-changing sim action (plow/plant/water/harvest/
+     * sell/expand, plus tick-driven ripen/wither and moisture-mirror transitions). Not serialized.
+     * Rendering does NOT consult it: VulkanRenderer rebuilds the scene mesh and HUD from live
+     * farm state every frame. The client's only reader is FarmGame's per-frame change check,
+     * which refreshes the window title when a sim step mutated state.
+     */
     public transient long version = 0;
     /**
      * End of the last processed tick interval; drives per-tick moisture decay and growth debt.

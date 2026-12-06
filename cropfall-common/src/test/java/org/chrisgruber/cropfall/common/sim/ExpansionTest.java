@@ -97,7 +97,7 @@ class ExpansionTest {
     @Test
     void expandDeductsCostAndFailsCleanly() {
         FarmState farm = new FarmState(4, 4, 0);
-        long cost = farm.expansionCost(); // (2*4 + 2*4 + 4) * 5 = 60
+        long cost = farm.expansionCost(); // (2*4 + 2*4 + 4) * 5 = 100
 
         // One coin short: clean failure — no mutation of anything observable.
         farm.coins = cost - 1;

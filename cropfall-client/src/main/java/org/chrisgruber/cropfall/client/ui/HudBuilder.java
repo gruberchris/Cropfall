@@ -28,13 +28,26 @@ public final class HudBuilder {
     public static final int HOTBAR_TOTAL_W = TOTAL_SLOTS * SLOT_W + (TOTAL_SLOTS - 1) * SLOT_GAP;
 
     /**
-     * Vertex budget for one HUD build. Raised 1200 -> 1600 with the market sell panel: a full
-     * panel (title + 3 crop rows + sell-all row) adds ~470 quads on top of the ~820-quad base
-     * HUD, and the emitters below have no bounds checks — overflow would throw mid-frame.
+     * Vertex budget for one HUD build. Raised 1200 -> 1600 with the market sell panel, then
+     * 1600 -> 2048 after measurement: the old "~820-quad base + ~470 panel ~= 1290" estimate was
+     * wrong (measured baseline is 855). Measured worst cases — both pinned by HudBuilderTest's
+     * saturation tests, which any future HUD addition must re-run and re-measure against:
+     * <ul>
+     *   <li>Honest reachable state — 64x64 farm, coins 12,345,678, level 99, ACT tool + PUMPKIN
+     *       seed card, GROWING+NEEDS-WATER inspector at (63,63), sell panel with every crop row —
+     *       emits <b>1473</b> quads.</li>
+     *   <li>Absurd long-session numbers (coins 9,999,999,999 + stacks of 999,999) emit <b>1589</b>:
+     *       within 11 quads of the old cap, and Long-scale text overflowed it outright.</li>
+     * </ul>
+     * 2048 leaves ~29% headroom (459 quads) over the absurd case. Overflow can no longer surface
+     * as a raw ArrayIndexOutOfBoundsException: {@link #emitQuad2D} tripwires with exact counts.
      * Public because VulkanRenderer sizes its fixed buffers from this plus
      * {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
      */
-    public static final int MAX_HUD_QUADS = 1600;
+    public static final int MAX_HUD_QUADS = 2048;
+
+    /** Float capacity of one build's vertex array ({@link #MAX_HUD_QUADS} quads); the tripwire bound. */
+    private static final int MAX_BUILD_FLOATS = MAX_HUD_QUADS * 4 * FarmMeshBuilder.VERTEX_FLOATS;
 
     /**
      * Soil moisture (0..{@link FarmState#MOISTURE_MAX}) below which a GROWING plot's inspector
@@ -622,6 +635,17 @@ public final class HudBuilder {
                                    float x2, float y2,
                                    float x3, float y3,
                                    float r, float g, float b) {
+        // Tripwire (mirrors VulkanRenderer.uploadCombinedMesh's pre-map check): build() sizes its
+        // arrays for exactly MAX_HUD_QUADS quads and every emitter funnels through here — the only
+        // write path into v/idx — so a budget breach would otherwise surface as a raw
+        // ArrayIndexOutOfBoundsException mid-frame. Fail loudly with exact numbers instead. One
+        // int compare per quad, no allocation; the element name isn't available this deep, so the
+        // quad's screen position is the cheap hint.
+        if (cursor[0] + 36 > MAX_BUILD_FLOATS) {
+            throw new IllegalStateException("HUD exceeds quad budget: emitted " + (cursor[0] / 36)
+                    + "/" + MAX_HUD_QUADS + " quads, next at (" + x0 + "," + y0 + ")"
+                    + " — re-measure with HudBuilderTest's saturation tests before raising the cap");
+        }
         int base = cursor[0] / FarmMeshBuilder.VERTEX_FLOATS;
         int vc = cursor[0];
         putV(v, vc, x0, y0, r, g, b);
