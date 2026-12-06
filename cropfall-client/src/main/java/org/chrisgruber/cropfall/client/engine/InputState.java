@@ -13,6 +13,9 @@ public final class InputState {
     public boolean hasSelection = false;
     /** True while the market sell panel overlay is open (toggled with S). */
     public boolean sellPanelOpen = false;
+    /** A2.9: plot under the cursor for the hover highlight (-1/-1 = none); owned by FarmGame. */
+    public int hoverX = -1;
+    public int hoverZ = -1;
 
     public void cycleCrop(int dir) {
         CropType[] all = CropType.values();

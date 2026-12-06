@@ -275,9 +275,9 @@ public final class ShaderLoader {
      * Push block is 128 bytes and declared identically in
      * both stages (the pipeline layout's push range covers VERTEX|FRAGMENT):
      * mat4 invViewProj + sunDir(xyz, w=sun visibility) + horizonColor(rgb, w=night factor)
-     * + zenithColor(rgb). The moon disc is drawn opposite the sun in the fragment stage
-     * (no separate uniform needed). Colors/directions are derived from
-     * VulkanRenderer.DayLighting so sky and scene lighting always agree.
+     * + zenithColor(rgb) + cloudParams(x=time seconds, y=coverage, z=sun warmth). The moon disc
+     * is drawn opposite the sun in the fragment stage (no separate uniform needed). Colors/
+     * directions are derived from VulkanRenderer.DayLighting so sky and scene lighting always agree.
      */
     public static final String SKY_VERT_GLSL = """
             #version 450
@@ -286,6 +286,7 @@ public final class ShaderLoader {
                 vec4 sunDir;       // xyz normalized direction to sun, w = sun visibility 0..1
                 vec4 horizonColor; // rgb horizon sky color, w = night factor (stars/moon) 0..1
                 vec4 zenithColor;  // rgb zenith sky color
+                vec4 cloudParams;  // x time seconds, y coverage 0..1, z sun warmth 0..1
             } pc;
             layout(location = 0) out vec3 vRay;
             void main() {
@@ -307,6 +308,7 @@ public final class ShaderLoader {
                 vec4 sunDir;
                 vec4 horizonColor;
                 vec4 zenithColor;
+                vec4 cloudParams; // x time seconds, y coverage 0..1, z sun warmth 0..1
             } pc;
             layout(location = 0) in vec3 vRay;
             layout(location = 0) out vec4 outColor;
@@ -317,6 +319,34 @@ public final class ShaderLoader {
                 return fract((p.x + p.y) * p.z);
             }
 
+            // Value noise + fbm for the drifting cloud layer (A2).
+            float vnoise(vec3 p) {
+                vec3 cell = floor(p);
+                vec3 f = fract(p);
+                f = f * f * (3.0 - 2.0 * f);
+                float n000 = hash13(cell);
+                float n100 = hash13(cell + vec3(1, 0, 0));
+                float n010 = hash13(cell + vec3(0, 1, 0));
+                float n110 = hash13(cell + vec3(1, 1, 0));
+                float n001 = hash13(cell + vec3(0, 0, 1));
+                float n101 = hash13(cell + vec3(1, 0, 1));
+                float n011 = hash13(cell + vec3(0, 1, 1));
+                float n111 = hash13(cell + vec3(1, 1, 1));
+                return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+                           mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
+            }
+
+            float fbm(vec3 p) {
+                float a = 0.5;
+                float s = 0.0;
+                for (int i = 0; i < 4; i++) {
+                    s += a * vnoise(p);
+                    p *= 2.13;
+                    a *= 0.5;
+                }
+                return s;
+            }
+
             void main() {
                 vec3 d = normalize(vRay);
                 float up = clamp(d.y, -1.0, 1.0);
@@ -324,6 +354,20 @@ public final class ShaderLoader {
                 // Vertical gradient horizon -> zenith; below the horizon fade to darker haze.
                 vec3 col = mix(pc.horizonColor.rgb, pc.zenithColor.rgb, pow(clamp(up, 0.0, 1.0), 0.55));
                 col = mix(col, pc.horizonColor.rgb * 0.45, clamp(-up * 3.0, 0.0, 1.0));
+
+                // Drifting fbm clouds on a virtual plane above the eye: project the ray onto it,
+                // scroll with time, threshold by coverage. Fades near/below the horizon so it
+                // never smears the ground line; warm-tinted toward the sun while it is up.
+                if (up > 0.02) {
+                    vec2 cuv = d.xz / (d.y + 0.12);
+                    vec3 np = vec3(cuv * 0.55 + vec2(pc.cloudParams.x * 0.014, pc.cloudParams.x * 0.005), pc.cloudParams.x * 0.01);
+                    float n = fbm(np);
+                    float cover = smoothstep(1.0 - pc.cloudParams.y * 0.85 - 0.12,
+                                             1.0 - pc.cloudParams.y * 0.85 + 0.22, n);
+                    float fade = smoothstep(0.02, 0.22, up); // thin out toward the horizon
+                    vec3 cloudCol = mix(vec3(0.92, 0.94, 0.97), vec3(1.0, 0.86, 0.70), pc.cloudParams.z * 0.55);
+                    col = mix(col, cloudCol, cover * fade * 0.75);
+                }
 
                 // Sun disc + glow, faded by sun visibility (sets with the lighting model).
                 vec3 sunDir = normalize(pc.sunDir.xyz);

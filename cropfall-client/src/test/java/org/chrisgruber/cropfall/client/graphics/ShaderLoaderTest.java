@@ -44,4 +44,18 @@ class ShaderLoaderTest {
         assertTrue(ShaderLoader.VERT_GLSL.contains("windSway(inPos, pc.windTime.x)"));
         assertTrue(ShaderLoader.SHADOW_VERT_GLSL.contains("windSway(inPos, pc.windTime.x)"));
     }
+
+    /**
+     * Both sky stages must declare the SAME push block (Vulkan UB otherwise): the A2 cloudParams
+     * vec4 is trailing in both, and VulkanRenderer.SKY_PUSH_BYTES must match the 128 B total.
+     */
+    @Test
+    void skyStagesSharePushBlockWithCloudParams() {
+        assertTrue(ShaderLoader.SKY_VERT_GLSL.contains("vec4 cloudParams;"),
+                "sky vertex stage must declare cloudParams");
+        assertTrue(ShaderLoader.SKY_FRAG_GLSL.contains("vec4 cloudParams;"),
+                "sky fragment stage must declare cloudParams");
+        // mat4 + 4 vec4 = 128 B: pin the renderer's allocation to the shader layout.
+        assertEquals(128, VulkanRenderer.SKY_PUSH_BYTES);
+    }
 }

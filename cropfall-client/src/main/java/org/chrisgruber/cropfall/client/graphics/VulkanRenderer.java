@@ -322,8 +322,9 @@ public final class VulkanRenderer implements Renderer {
     /** Scene/HUD push block: mat4 mvp + sunDir + sunColor + ambient + windTime = 128 B.
      *  Vulkan guarantees maxPushConstantSize >= 128; createPipeline() verifies the device value. */
     private static final int SCENE_PUSH_BYTES = 128;
-    /** Sky pass push block: invViewProj + sunDir + horizonColor + zenithColor = 112 B. */
-    private static final int SKY_PUSH_BYTES = 112;
+    /** Sky pass push block: invViewProj + sunDir + horizonColor + zenithColor + cloudParams = 128 B
+     *  (A2 clouds added the trailing vec4; still within Vulkan's guaranteed minimum). */
+    static final int SKY_PUSH_BYTES = 128;
     /** Shadow pass push block: mat4 lightVP + vec4 windTime = 80 B (under the 128 B guarantee). */
     private static final int SHADOW_PUSH_BYTES = 80;
     /** Post pass push block: vec4 params + vec4 texel = 32 B. */
@@ -346,6 +347,20 @@ public final class VulkanRenderer implements Renderer {
     /** Package-private for tests: FarmMeshBuilderTest pins these against the shared budgets. */
     static final long VERTEX_BUFFER_SIZE = MAX_MESH_QUADS * 4L * VERTEX_FLOATS * Float.BYTES;
     static final long INDEX_BUFFER_SIZE = MAX_MESH_QUADS * 6L * Integer.BYTES;
+
+    /**
+     * A2 dressing buffers: sized from SetDressingBuilder's worst-case budgets, uploaded only when
+     * the farm extent changes (never per-frame). The emissive buffer holds the barn windows drawn
+     * in a separate unlit pass so they can glow at night. Package-private for tests.
+     */
+    static final long DRESSING_VERTEX_BUFFER_SIZE =
+            SetDressingBuilder.MAX_DRESSING_QUADS * 4L * VERTEX_FLOATS * Float.BYTES;
+    static final long DRESSING_INDEX_BUFFER_SIZE =
+            SetDressingBuilder.MAX_DRESSING_QUADS * 6L * Integer.BYTES;
+    static final long EMISSIVE_VERTEX_BUFFER_SIZE =
+            SetDressingBuilder.MAX_EMISSIVE_QUADS * 4L * VERTEX_FLOATS * Float.BYTES;
+    static final long EMISSIVE_INDEX_BUFFER_SIZE =
+            SetDressingBuilder.MAX_EMISSIVE_QUADS * 6L * Integer.BYTES;
 
     private long window;
     private VkInstance instance;
@@ -434,6 +449,24 @@ public final class VulkanRenderer implements Renderer {
     private int indexCount3D = 0;
     private int indexCountHud = 0;
 
+    // A2 dressing: static world geometry in its own buffers (rebuilt only on farm-extent change),
+    // plus the tiny emissive buffer for barn windows drawn unlit so they glow at night.
+    private long dressingVertexBuffer = NULL;
+    private long dressingVertexMemory = NULL;
+    private long dressingIndexBuffer = NULL;
+    private long dressingIndexMemory = NULL;
+    private int dressingIndexCount = 0;
+    private long emissiveVertexBuffer = NULL;
+    private long emissiveVertexMemory = NULL;
+    private long emissiveIndexBuffer = NULL;
+    private long emissiveIndexMemory = NULL;
+    private int emissiveIndexCount = 0;
+    /** Farm extent the dressing buffers were last built for (-1 = not yet). */
+    private int dressedW = -1;
+    private int dressedD = -1;
+    /** A2.8 harvest-ghost tracker (render-thread only, updated once per frame in render()). */
+    private final CropAnim cropAnim = new CropAnim();
+
     private long commandPool = NULL;
     private VkCommandBuffer[] commandBuffers = new VkCommandBuffer[0];
     private final long[] imageAvailable = new long[MAX_FRAMES_IN_FLIGHT];
@@ -471,6 +504,7 @@ public final class VulkanRenderer implements Renderer {
         createSwapchainObjects();
         createPipeline();
         createMeshBuffers();
+        createDressingBuffers();
         createCommandPoolAndBuffers();
         createSyncObjects();
         log.info("Vulkan renderer ready: {}x{} swapchain, {} image(s)", swapchainW, swapchainH, swapchainImages.length);
@@ -1823,6 +1857,70 @@ public final class VulkanRenderer implements Renderer {
         indexMemory = ib[1];
     }
 
+    /** A2 dressing + emissive buffers: device-level like the mesh buffers (extent-independent). */
+    private void createDressingBuffers() {
+        long[] vb = createBuffer(DRESSING_VERTEX_BUFFER_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        dressingVertexBuffer = vb[0];
+        dressingVertexMemory = vb[1];
+        long[] ib = createBuffer(DRESSING_INDEX_BUFFER_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        dressingIndexBuffer = ib[0];
+        dressingIndexMemory = ib[1];
+        long[] evb = createBuffer(EMISSIVE_VERTEX_BUFFER_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        emissiveVertexBuffer = evb[0];
+        emissiveVertexMemory = evb[1];
+        long[] eib = createBuffer(EMISSIVE_INDEX_BUFFER_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        emissiveIndexBuffer = eib[0];
+        emissiveIndexMemory = eib[1];
+    }
+
+    /**
+     * Uploads the static dressing geometry when the farm extent changes (expansion), and refreshes
+     * the tiny barn-window mesh every frame so its day-glass -> warm-glow lerp can follow night.
+     */
+    private void ensureDressingUploaded(FarmState farm) {
+        if (farm.width != dressedW || farm.depth != dressedD) {
+            FarmMeshBuilder.MeshData dressing = SetDressingBuilder.build(farm);
+            uploadToBuffer(dressingVertexMemory, dressing.vertices());
+            uploadToBuffer(dressingIndexMemory, dressing.indices());
+            dressingIndexCount = dressing.indices().length;
+            dressedW = farm.width;
+            dressedD = farm.depth;
+        }
+    }
+
+    /** Per-frame window refresh: geometry is 3 quads, so re-uploading it costs nothing. */
+    private void uploadWindows(FarmState farm, float night) {
+        FarmMeshBuilder.MeshData windows = SetDressingBuilder.buildWindows(farm, night);
+        uploadToBuffer(emissiveVertexMemory, windows.vertices());
+        uploadToBuffer(emissiveIndexMemory, windows.indices());
+        emissiveIndexCount = windows.indices().length;
+    }
+
+    /** Host-visible coherent upload following the vkMapMemory pattern of uploadCombinedMesh. */
+    private void uploadToBuffer(long memory, float[] data) {
+        long bytes = (long) data.length * Float.BYTES;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            PointerBuffer pData = stack.mallocPointer(1);
+            check(vkMapMemory(device, memory, 0, bytes, 0, pData), "vkMap dressing vertex");
+            pData.getByteBuffer(0, (int) bytes).asFloatBuffer().put(data);
+            vkUnmapMemory(device, memory);
+        }
+    }
+
+    private void uploadToBuffer(long memory, int[] data) {
+        long bytes = (long) data.length * Integer.BYTES;
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            PointerBuffer pData = stack.mallocPointer(1);
+            check(vkMapMemory(device, memory, 0, bytes, 0, pData), "vkMap dressing index");
+            pData.getByteBuffer(0, (int) bytes).asIntBuffer().put(data);
+            vkUnmapMemory(device, memory);
+        }
+    }
+
     private long[] createBuffer(long size, int usage, int properties) {
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkBufferCreateInfo bufferInfo = VkBufferCreateInfo.calloc(stack)
@@ -1940,7 +2038,13 @@ public final class VulkanRenderer implements Renderer {
 
             check(vkResetFences(device, fenceBuf), "vkResetFences");
 
-            var mesh3D = FarmMeshBuilder.build(farm, selX, selZ, effects, nowMillis);
+            // A2.8: diff plot states for harvest ghosts before building this frame's mesh.
+            cropAnim.update(farm, nowMillis);
+            ensureDressingUploaded(farm);
+            int hoverX = (input != null) ? input.hoverX : -1;
+            int hoverZ = (input != null) ? input.hoverZ : -1;
+            var mesh3D = FarmMeshBuilder.build(farm, selX, selZ, hoverX, hoverZ, effects,
+                    cropAnim.activeGhosts(nowMillis), nowMillis);
             var meshHud = (input != null)
                     ? HudBuilder.build(swapchainW, swapchainH, farm, input, nowMillis)
                     : null;
@@ -2024,6 +2128,11 @@ public final class VulkanRenderer implements Renderer {
                     .put(lighting.skyG() * 0.72f)
                     .put(Math.min(1.0f, lighting.skyB() * 1.08f))
                     .put(0.0f);
+            // A2 clouds: x = wind time (seconds), y = coverage, z = sun visibility (warmth tint).
+            sb.put(windSeconds).put(0.5f).put(sunVis).put(0.0f);
+
+            // Barn windows glow warm as night takes over (same `night` factor the sky uses).
+            uploadWindows(farm, night);
 
             // ---- A1 shadow + post uniforms (this frame's slot) ----
             int slot = currentFrame;
@@ -2061,6 +2170,17 @@ public final class VulkanRenderer implements Renderer {
                     .put(VIGNETTE_STRENGTH).put(0.0f).put(0.0f);
             pb.put(1.0f / swapchainW).put(1.0f / swapchainH).put(0.0f).put(0.0f);
 
+            // Emissive pass (barn windows): same layout as the scene push, but ambient.w = 1
+            // selects the fragment stage's unlit branch so the window color passes through and
+            // glows regardless of scene lighting; sway is pinned to 0 (windows don't move).
+            ByteBuffer emissivePush = stack.malloc(SCENE_PUSH_BYTES);
+            var epb = emissivePush.asFloatBuffer();
+            epb.put(m);
+            epb.put(lighting.sunX).put(lighting.sunY).put(lighting.sunZ).put(lighting.timeOfDay);
+            epb.put(lighting.sunR).put(lighting.sunG).put(lighting.sunB).put(lighting.sunIntensity);
+            epb.put(1.0f).put(1.0f).put(1.0f).put(1.0f); // ambient.w = 1: unlit pass-through
+            epb.put(windSeconds).put(0.0f).put(0.0f).put(0.0f);
+
             renderCalls++;
             boolean doShot = screenshotPath != null && !screenshotDone && renderCalls >= 20;
             if (doShot) {
@@ -2083,7 +2203,7 @@ public final class VulkanRenderer implements Renderer {
             VkCommandBuffer cmd = commandBuffers[imageIndex];
             check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
             recordCommandBuffer(cmd, imageIndex, slot, pushBytes, skyPush, shadowPush, postPush,
-                    windSeconds, lighting, doShot, stack);
+                    emissivePush, windSeconds, lighting, doShot, stack);
 
             // NOTE: LWJGL 3.4.3 does NOT auto-set waitSemaphoreCount from pWaitSemaphores
             // (verified by StructAutoCountTest) — set it explicitly AFTER the pointer setter.
@@ -2247,6 +2367,7 @@ public final class VulkanRenderer implements Renderer {
     private void recordCommandBuffer(VkCommandBuffer cmd, int imageIndex, int slot,
                                        ByteBuffer pushBytes, ByteBuffer skyPush,
                                        ByteBuffer shadowPush, ByteBuffer postPush,
+                                       ByteBuffer emissivePush,
                                        float windSeconds, DayLighting lighting, boolean doShot,
                                        MemoryStack stack) {
         VkCommandBufferBeginInfo beginInfo = VkCommandBufferBeginInfo.calloc(stack)
@@ -2347,6 +2468,29 @@ public final class VulkanRenderer implements Renderer {
         vkCmdBindVertexBuffers(cmd, 0, vb, offsets);
         vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, indexCount3D, 1, 0, 0, 0);
+
+        // A2 dressing: static world geometry (fence/pond/barn/trees...) in its own buffers, drawn
+        // with the SAME pipeline + scene push constants + descriptor set as the crops — only the
+        // VBO/IBO pair changes. Depth testing handles occlusion against the scene naturally.
+        if (dressingIndexCount > 0) {
+            LongBuffer dvb = stack.mallocLong(1);
+            dvb.put(0, dressingVertexBuffer);
+            vkCmdBindVertexBuffers(cmd, 0, dvb, offsets);
+            vkCmdBindIndexBuffer(cmd, dressingIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, dressingIndexCount, 1, 0, 0, 0);
+        }
+
+        // Emissive pass (barn windows): unlit push constants (ambient.w = 1) so the glass color
+        // passes through and glows at night; rebinds its own tiny VBO/IBO.
+        if (emissiveIndexCount > 0) {
+            LongBuffer evb = stack.mallocLong(1);
+            evb.put(0, emissiveVertexBuffer);
+            vkCmdBindVertexBuffers(cmd, 0, evb, offsets);
+            vkCmdBindIndexBuffer(cmd, emissiveIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdPushConstants(cmd, pipelineLayout,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, emissivePush);
+            vkCmdDrawIndexed(cmd, emissiveIndexCount, 1, 0, 0, 0);
+        }
 
         if (indexCountHud > 0 && hudPipeline != NULL) {
             Matrix4f ortho = new Matrix4f().ortho(0, swapchainW, 0, swapchainH, -1f, 1f, true);
@@ -2649,6 +2793,14 @@ public final class VulkanRenderer implements Renderer {
             if (vertexMemory != NULL) vkFreeMemory(device, vertexMemory, null);
             if (indexBuffer != NULL) vkDestroyBuffer(device, indexBuffer, null);
             if (indexMemory != NULL) vkFreeMemory(device, indexMemory, null);
+            if (dressingVertexBuffer != NULL) vkDestroyBuffer(device, dressingVertexBuffer, null);
+            if (dressingVertexMemory != NULL) vkFreeMemory(device, dressingVertexMemory, null);
+            if (dressingIndexBuffer != NULL) vkDestroyBuffer(device, dressingIndexBuffer, null);
+            if (dressingIndexMemory != NULL) vkFreeMemory(device, dressingIndexMemory, null);
+            if (emissiveVertexBuffer != NULL) vkDestroyBuffer(device, emissiveVertexBuffer, null);
+            if (emissiveVertexMemory != NULL) vkFreeMemory(device, emissiveVertexMemory, null);
+            if (emissiveIndexBuffer != NULL) vkDestroyBuffer(device, emissiveIndexBuffer, null);
+            if (emissiveIndexMemory != NULL) vkFreeMemory(device, emissiveIndexMemory, null);
             if (graphicsPipeline != NULL) vkDestroyPipeline(device, graphicsPipeline, null);
             if (hudPipeline != NULL) vkDestroyPipeline(device, hudPipeline, null);
             if (skyPipeline != NULL) vkDestroyPipeline(device, skyPipeline, null);
