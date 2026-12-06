@@ -2,6 +2,7 @@ package org.chrisgruber.cropfall.common.save;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.chrisgruber.cropfall.common.sim.CropQuality;
 import org.chrisgruber.cropfall.common.sim.CropType;
 import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.chrisgruber.cropfall.common.sim.Plot;
@@ -20,6 +21,9 @@ import org.chrisgruber.cropfall.common.sim.PlotState;
  *       CropType ordinal order, written only for crops with units &gt; 0. The legacy
  *       {@code watered} flag is still emitted as a derived convenience ({@code moisture > 0}) for
  *       old tooling, but loading ignores it: the mirror is always re-derived from moisture.</li>
+ *   <li><b>v3</b>: adds per-plot {@code fertilized} boolean and quality-aware inventory entries 
+ *       with optional {@code "quality": "NORMAL"|"HIGH"} field (defaults to NORMAL when absent for 
+ *       v2 compatibility). Also persists {@code fertilizerBags} count at the top level.</li>
  * </ul>
  *
  * <p>Farm expansion ({@link FarmState#expand()}) needs NO schema change: {@code width}/{@code depth}
@@ -46,6 +50,8 @@ public final class SaveData {
     public List<PlotDto> plots = new ArrayList<>();
     /** Produce counts, v2 only. Absent (v1 files) or empty -> empty inventory after load. */
     public List<InventoryEntryDto> inventory = new ArrayList<>();
+    /** Fertilizer bags held by player, v3 only. Absent in v1/v2 -> 0 after load. */
+    public long fertilizerBags = 0;
 
     public static final class PlotDto {
         public int x;
@@ -59,12 +65,16 @@ public final class SaveData {
         public float moisture;
         public long readyAtMillis;
         public long witherAtMillis;
+        /** Fertilized flag, v3 only. Absent in v1/v2 -> false after load. */
+        public boolean fertilized;
     }
 
-    /** One inventory row: crop name + unit count. Unknown names are skipped on load. */
+    /** One inventory row: crop name + unit count + optional quality (v3). Unknown names skipped on load. */
     public static final class InventoryEntryDto {
         public String crop;
         public long units;
+        /** Quality tier, v3 only. Absent or null -> NORMAL (v2 compatibility). */
+        public String quality;
     }
 
     public static SaveData from(FarmState farm, long nowMillis) {
@@ -75,6 +85,7 @@ public final class SaveData {
         s.xp = farm.xp;
         s.level = farm.level;
         s.savedAtMillis = nowMillis;
+        s.fertilizerBags = farm.fertilizerBags;
         for (int x = 0; x < farm.width; x++) {
             for (int z = 0; z < farm.depth; z++) {
                 Plot p = farm.plots[x][z];
@@ -89,16 +100,27 @@ public final class SaveData {
                 d.watered = p.moisture > 0f;
                 d.readyAtMillis = p.readyAtMillis;
                 d.witherAtMillis = p.witherAtMillis;
+                d.fertilized = p.fertilized;
                 s.plots.add(d);
             }
         }
         // Deterministic ordinal order; zero-count crops are omitted to keep saves compact.
+        // v3: emit separate entries for NORMAL and HIGH quality when both are held.
         for (CropType crop : CropType.values()) {
-            long units = farm.inventory.count(crop);
-            if (units > 0) {
+            long normalUnits = farm.inventory.count(crop, CropQuality.NORMAL);
+            if (normalUnits > 0) {
                 InventoryEntryDto e = new InventoryEntryDto();
                 e.crop = crop.name();
-                e.units = units;
+                e.units = normalUnits;
+                e.quality = CropQuality.NORMAL.name();
+                s.inventory.add(e);
+            }
+            long highUnits = farm.inventory.count(crop, CropQuality.HIGH);
+            if (highUnits > 0) {
+                InventoryEntryDto e = new InventoryEntryDto();
+                e.crop = crop.name();
+                e.units = highUnits;
+                e.quality = CropQuality.HIGH.name();
                 s.inventory.add(e);
             }
         }
@@ -112,6 +134,10 @@ public final class SaveData {
         FarmState farm = new FarmState(width, depth, coins);
         farm.xp = xp;
         farm.level = Math.max(1, level);
+        // v3: load fertilizer bags (absent in v1/v2 -> 0).
+        if (version >= 3) {
+            farm.fertilizerBags = Math.max(0, fertilizerBags);
+        }
         // Explicit JSON nulls overwrite the field initializers with null (Gson behavior), so both
         // collections are guarded: null plots -> constructor-default all-GRASS farm at saved
         // width/depth; null inventory -> empty. Tolerant load, not a .bak fallback trigger.
@@ -132,13 +158,26 @@ public final class SaveData {
                 p.watered = p.moisture > 0f;
                 p.readyAtMillis = d.readyAtMillis;
                 p.witherAtMillis = d.witherAtMillis;
+                // v3: load fertilized flag (absent in v1/v2 -> false).
+                if (version >= 3) {
+                    p.fertilized = d.fertilized;
+                }
             }
         }
         if (inventory != null) {
             for (InventoryEntryDto e : inventory) {
                 CropType crop = parseCrop(e.crop);
                 if (crop == null || e.units <= 0) continue; // unknown names and non-positive units skipped
-                farm.inventory.add(crop, e.units);
+                // v3: parse quality field (absent/null -> NORMAL for v2 compatibility).
+                CropQuality quality = CropQuality.NORMAL;
+                if (version >= 3 && e.quality != null) {
+                    try {
+                        quality = CropQuality.valueOf(e.quality);
+                    } catch (IllegalArgumentException ignored) {
+                        // Unknown quality name -> default to NORMAL.
+                    }
+                }
+                farm.inventory.add(crop, quality, e.units);
             }
         }
         return farm;
