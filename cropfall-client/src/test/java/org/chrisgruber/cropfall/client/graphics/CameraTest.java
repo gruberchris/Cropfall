@@ -3,6 +3,7 @@ package org.chrisgruber.cropfall.client.graphics;
 import static org.junit.jupiter.api.Assertions.*;
 import org.chrisgruber.cropfall.common.sim.FarmState;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.junit.jupiter.api.Test;
 
@@ -213,5 +214,162 @@ class CameraTest {
         cam.update(0f);
         cam.update(-1f);
         assertEquals(cam.yawDeg(), 35f, 1e-6f); // untouched until a positive dt arrives
+    }
+
+    // ---- A3.11 idle drift ----
+
+    @Test
+    void idleDriftStartsOnlyAfterDelayAndStopsOnInput() {
+        Camera cam = new Camera();
+        float yaw0 = cam.targetYawDeg();
+        // Just under the delay: no drift yet.
+        for (int i = 0; i < (int) ((Camera.IDLE_DRIFT_DELAY_S - 0.5) * 60); i++) {
+            cam.update(1f / 60f);
+        }
+        assertEquals(yaw0, cam.targetYawDeg(), 1e-4f, "must not drift before the idle delay");
+
+        // Past the delay: the target advances at the drift rate (current eases toward it).
+        for (int i = 0; i < 60; i++) {
+            cam.update(1f / 60f);
+        }
+        float drifted = cam.targetYawDeg() - yaw0;
+        assertTrue(drifted > 0.5f * Camera.DRIFT_DEG_PER_SEC && drifted < 2.0f * Camera.DRIFT_DEG_PER_SEC,
+                "drift rate off: gained " + drifted + " deg in ~1s past the delay");
+        assertTrue(cam.yawDeg() > yaw0, "rendered yaw must follow the drifting target");
+
+        // Any input pauses drift immediately: the target holds still for another sub-delay window.
+        cam.orbit(10f, 0f);
+        float afterOrbit = cam.targetYawDeg();
+        for (int i = 0; i < (int) ((Camera.IDLE_DRIFT_DELAY_S - 1.0) * 60); i++) {
+            cam.update(1f / 60f);
+        }
+        assertEquals(afterOrbit, cam.targetYawDeg(), 1e-4f, "input must pause the idle drift");
+
+        // Zoom counts as input too.
+        for (int i = 0; i < (int) ((Camera.IDLE_DRIFT_DELAY_S + 1.0) * 60); i++) {
+            cam.update(1f / 60f);
+        }
+        assertTrue(cam.targetYawDeg() > afterOrbit, "drift must resume after a long idle window");
+        cam.zoom(1.1f);
+        float afterZoom = cam.targetYawDeg();
+        for (int i = 0; i < 30; i++) {
+            cam.update(1f / 60f);
+        }
+        assertEquals(afterZoom, cam.targetYawDeg(), 1e-4f, "zoom must pause the idle drift");
+
+        // Reset clears the shake and restarts the idle gate.
+        cam.triggerShake(0.3f);
+        cam.reset();
+        assertArrayEquals(new float[]{0f, 0f, 0f}, cam.shakeOffset(), 0f);
+    }
+
+    // ---- A3.11 shake ----
+
+    @Test
+    void shakeIsBoundedDecaysToExactlyZeroAndKeepsViewRotation() {
+        Camera cam = new Camera();
+        Matrix4f calmView = new Matrix4f(cam.view());
+        cam.triggerShake(0.3f);
+
+        // Mid-shake: offset exists, every component is bounded by the magnitude (y by 0.6x),
+        // and the view's ROTATION is unchanged — shake translates eye+target together so pick
+        // rays stay consistent with what is drawn.
+        for (int i = 0; i < 6; i++) {
+            cam.update(1f / 60f);
+        }
+        float[] sh = cam.shakeOffset();
+        assertTrue(Math.abs(sh[0]) <= 0.3f + 1e-6f && Math.abs(sh[2]) <= 0.3f + 1e-6f,
+                "shake components must stay within the trigger magnitude");
+        assertTrue(Math.abs(sh[1]) <= 0.3f * 0.6f + 1e-6f);
+        Matrix4f shakenView = new Matrix4f(cam.view());
+        float[] calmArr = new float[16];
+        float[] shakenArr = new float[16];
+        calmView.get(calmArr);
+        shakenView.get(shakenArr);
+        for (int col = 0; col < 3; col++) { // rotation part: columns 0..2, rows 0..2
+            for (int row = 0; row < 3; row++) {
+                assertEquals(calmArr[col * 4 + row], shakenArr[col * 4 + row], 1e-5f,
+                        "shake must not rotate the view (picking consistency)");
+            }
+        }
+
+        // After the duration: exactly zero offset and no residual jitter over many frames.
+        for (int i = 0; i < (int) (Camera.SHAKE_DURATION_S * 60) + 30; i++) {
+            cam.update(1f / 60f);
+        }
+        assertArrayEquals(new float[]{0f, 0f, 0f}, cam.shakeOffset(), 0f);
+        for (int i = 0; i < 120; i++) {
+            cam.update(1f / 60f);
+            assertArrayEquals(new float[]{0f, 0f, 0f}, cam.shakeOffset(), 0f);
+        }
+    }
+
+    @Test
+    void shakeMagnitudeIsClampedAndReTriggerRestarts() {
+        Camera cam = new Camera();
+        cam.triggerShake(99f); // absurd magnitude clamps
+        cam.update(1f / 60f);
+        float[] sh = cam.shakeOffset();
+        double len = Math.sqrt(sh[0] * (double) sh[0] + sh[1] * (double) sh[1] + sh[2] * (double) sh[2]);
+        assertTrue(len <= Camera.MAX_SHAKE_MAGNITUDE * 1.6f + 1e-4,
+                "clamped shake vector length off: " + len);
+
+        // Re-triggering mid-shake restarts the envelope at full amplitude.
+        for (int i = 0; i < 20; i++) {
+            cam.update(1f / 60f);
+        }
+        float[] decayed = cam.shakeOffset();
+        cam.triggerShake(0.5f);
+        cam.update(1f / 60f);
+        float[] restarted = cam.shakeOffset();
+        double rLen = Math.sqrt(restarted[0] * (double) restarted[0]
+                + restarted[1] * (double) restarted[1] + restarted[2] * (double) restarted[2]);
+        double dLen = Math.sqrt(decayed[0] * (double) decayed[0]
+                + decayed[1] * (double) decayed[1] + decayed[2] * (double) decayed[2]);
+        assertTrue(rLen > dLen, "re-trigger must restore amplitude");
+    }
+
+    // ---- A3.12 world-to-screen projection (floating labels) ----
+
+    @Test
+    void projectToScreenRoundTripsThroughPickRay() {
+        Camera cam = new Camera();
+        cam.orbit(20, 8); // non-default angles: the pin must hold for any view
+        int w = 1280;
+        int h = 720;
+        Matrix4f vp = cam.viewProjection((float) w / h);
+
+        // A ground point near the farm center projects on-screen, and feeding those pixels back
+        // through pickRay + intersectGround lands on the SAME world point — the exact inverse of
+        // projectToScreen under this pipeline's Y-flipped NDC convention. This is what keeps a
+        // floating "+1 WHEAT" label glued to its plot at any camera angle/zoom/shake.
+        float wx = 3.5f;
+        float wz = -2.25f;
+        float[] px = Camera.projectToScreen(wx, 0f, wz, vp, w, h);
+        assertNotNull(px, "a point near the look-at target must be in front of the camera");
+        assertTrue(px[0] > 0 && px[0] < w && px[1] > 0 && px[1] < h,
+                "projection landed off-screen: (" + px[0] + "," + px[1] + ")");
+        float[] ray = cam.pickRay(px[0], px[1], w, h);
+        float[] ground = Camera.intersectGround(ray);
+        assertNotNull(ground);
+        assertEquals(wx, ground[0], 1e-2f, "round-trip X drifted — projection/pick conventions diverged");
+        assertEquals(wz, ground[1], 1e-2f, "round-trip Z drifted — projection/pick conventions diverged");
+
+        // Higher world Y must read higher on screen (smaller pixel y): NDC -1 is the top row.
+        float[] low = Camera.projectToScreen(0f, 0f, 0f, vp, w, h);
+        float[] high = Camera.projectToScreen(0f, 3f, 0f, vp, w, h);
+        assertNotNull(low);
+        assertNotNull(high);
+        assertTrue(high[1] < low[1], "a point above the ground must project ABOVE it on screen");
+    }
+
+    @Test
+    void projectToScreenRejectsPointsBehindTheCamera() {
+        Camera cam = new Camera();
+        Matrix4f vp = cam.viewProjection(16f / 9f);
+        Vector3f eye = cam.eye();
+        // The look-at target is the origin, so doubling the eye position puts the point directly
+        // BEHIND the camera: clip w <= 0 and callers must skip it rather than draw a mirror image.
+        assertNull(Camera.projectToScreen(eye.x() * 2f, eye.y(), eye.z() * 2f, vp, 800, 600));
     }
 }

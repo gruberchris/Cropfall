@@ -32,22 +32,26 @@ public final class HudBuilder {
     /**
      * Vertex budget for one HUD build. Raised 1200 -> 1600 with the market sell panel, then
      * 1600 -> 2048 after measurement: the old "~820-quad base + ~470 panel ~= 1290" estimate was
-     * wrong (measured baseline is 855). Measured worst cases — both pinned by HudBuilderTest's
-     * saturation tests, which any future HUD addition must re-run and re-measure against:
+     * wrong (measured baseline is 855). Then 2048 -> 3584 for the A3.12 motion layers, which add
+     * a bounded but large worst case on top of the static HUD: TOAST_MAX toasts x (backing +
+     * TOAST_MAX_CHARS text) plus LABEL_MAX floating labels x LABEL_MAX_CHARS plus SLOT_COUNT slot
+     * pulses — the vector font costs up to 7 quads per character ('Q'), so motion alone can reach
+     * ~1300. Measured worst cases — all pinned by HudBuilderTest's saturation tests, which any
+     * future HUD addition must re-run and re-measure against:
      * <ul>
-     *   <li>Honest reachable state — 64x64 farm, coins 12,345,678, level 99, ACT tool + PUMPKIN
-     *       seed card, GROWING+NEEDS-WATER inspector at (63,63), sell panel with every crop row —
-     *       emits <b>1709</b> quads. (+236 over the pre-weather/fertilizer HUD: weather badge,
-     *       fertilizer buy row + quality-split counts, BAGS chip, FERT tag, longer legend.)</li>
-     *   <li>Absurd long-session numbers (coins 9,999,999,999 + stacks of 999,999) emit <b>1825</b>:
-     *       within 223 quads of the cap. Long-scale text overflowed the old 1600 outright.</li>
+     *   <li>Honest reachable state (static HUD) — 64x64 farm, coins 12,345,678, level 99, ACT tool
+     *       + PUMPKIN seed card, GROWING+NEEDS-WATER inspector at (63,63), sell panel with every
+     *       crop row — emits <b>1709</b> quads.</li>
+     *   <li>Absurd long-session numbers (static HUD) — coins 9,999,999,999 + stacks of 999,999 —
+     *       emit <b>1825</b>.</li>
+     *   <li>Motion worst case — the absurd skeleton plus max-length 'Q'-glyph toasts/labels and
+     *       all slot pulses live — emits <b>3121</b>; 3584 leaves ~15% headroom over it.</li>
      * </ul>
-     * 2048 leaves ~11% headroom (223 quads) over the absurd case. Overflow can no longer surface
-     * as a raw ArrayIndexOutOfBoundsException: {@link #emitQuad2D} tripwires with exact counts.
-     * Public because VulkanRenderer sizes its fixed buffers from this plus
-     * {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
+     * Overflow can no longer surface as a raw ArrayIndexOutOfBoundsException: {@link #emitQuad2D}
+     * tripwires with exact counts. Public because VulkanRenderer sizes its fixed buffers from this
+     * plus {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
      */
-    public static final int MAX_HUD_QUADS = 2048;
+    public static final int MAX_HUD_QUADS = 3584;
 
     /** Float capacity of one build's vertex array ({@link #MAX_HUD_QUADS} quads); the tripwire bound. */
     private static final int MAX_BUILD_FLOATS = MAX_HUD_QUADS * 4 * FarmMeshBuilder.VERTEX_FLOATS;
@@ -197,25 +201,53 @@ public final class HudBuilder {
 
     public static FarmMeshBuilder.MeshData build(int screenW, int screenH, FarmState farm,
                                                  InputState input, long nowMillis) {
+        return build(screenW, screenH, farm, input, nowMillis, null, null);
+    }
+
+    /** One projected floating label in screen pixels (see {@code Camera.projectToScreen}). */
+    public record ScreenLabel(String text, float x, float y, float r, float g, float b, float alpha) {}
+
+    /**
+     * A3.12 motion-aware build. {@code motion} drives the intro fade/slide, coin tick-up display,
+     * eased XP fill, toast stack and hotbar pulses; {@code labels} are pre-projected world-anchored
+     * texts (the renderer projects them with the frame's view-projection). Both may be null — then
+     * this is byte-for-byte the old static HUD.
+     */
+    public static FarmMeshBuilder.MeshData build(int screenW, int screenH, FarmState farm,
+                                                 InputState input, long nowMillis,
+                                                 HudMotion motion, List<ScreenLabel> labels) {
         float[] v = new float[MAX_HUD_QUADS * 4 * FarmMeshBuilder.VERTEX_FLOATS];
         int[] idx = new int[MAX_HUD_QUADS * 6];
         int[] cursor = {0, 0};
 
+        // A3.12 motion context: putV (the single vertex write point) reads these, so every emitter
+        // — rects, borders, diamonds and the vector font alike — fades/slides without signature
+        // churn. Reset on EVERY build call, so a tripwire throw mid-build can never leak state.
+        float introP = motion == null ? 1f : motion.introProgress();
+        alphaScale = introP * introP * (3f - 2f * introP); // smoothstep fade-in over the intro
+        ySlide = bottomIntroSlide(introP);
+
         // 1. Top Status Bar: Coins, Level, XP, Active Tool, Clock
-        buildTopBar(v, idx, cursor, screenW, screenH, farm, input, nowMillis);
+        buildTopBar(v, idx, cursor, screenW, screenH, farm, input, nowMillis, motion);
 
-        // 2. Bottom-Left: Selected Seed / Crop Selector Card
+        // 2-4. Bottom row slides up into place during the intro; top bar and overlays do not.
+        ySlide = bottomIntroSlide(introP);
         buildSeedCard(v, idx, cursor, screenW, screenH, input, farm);
-
-        // 3. Bottom-Center: Hotbar + Quick Controls Legend
-        buildHotbarAndControls(v, idx, cursor, screenW, screenH, input, farm);
-
-        // 4. Bottom-Right: Selected Plot Inspector Card
+        buildHotbarAndControls(v, idx, cursor, screenW, screenH, input, farm, motion);
         buildPlotInspectorCard(v, idx, cursor, screenW, screenH, farm, input, nowMillis);
 
         // 5. Center Overlay (only while open): Market Sell Panel — drawn last so it sits on top.
+        ySlide = 0f;
         if (input.sellPanelOpen) {
             buildSellPanel(v, idx, cursor, screenW, screenH, farm, nowMillis);
+        }
+
+        // 6. A3.12 motion layers: toast stack under the status bar, then floating labels on top.
+        if (motion != null) {
+            buildToasts(v, idx, cursor, screenW, motion);
+        }
+        if (labels != null && !labels.isEmpty()) {
+            buildLabels(v, idx, cursor, labels);
         }
 
         // Trim unused vertices/indices
@@ -226,10 +258,48 @@ public final class HudBuilder {
         return new FarmMeshBuilder.MeshData(vv, ii);
     }
 
+    /** Bottom-row intro slide: 24 px at progress 0 easing to exactly 0 (quadratic ease-out). */
+    private static float bottomIntroSlide(float introP) {
+        float q = 1f - introP;
+        return q * q * 24f;
+    }
+
+    /** A3.12 toast stack: dark-backed centered messages under the status bar, oldest on top. */
+    private static void buildToasts(float[] v, int[] idx, int[] cursor, int sw, HudMotion motion) {
+        float prevAlpha = alphaScale;
+        for (int i = 0; i < motion.activeToastCount(); i++) {
+            float a = motion.toastAlpha(i);
+            if (a <= 0f) continue;
+            String text = motion.toastText(i);
+            int tw = textWidth(text, 12);
+            int bw = tw + 24;
+            int bx = Math.max(8, (sw - bw) / 2);
+            int by = 60 + i * 30;
+            alphaScale = prevAlpha * a;
+            emitRect(v, idx, cursor, bx, by, bw, 24, 0.06f, 0.08f, 0.11f); // readability backing
+            emitCenteredText(v, idx, cursor, text, bx, by, bw, 24, 12, 1.0f, 0.92f, 0.55f);
+        }
+        alphaScale = prevAlpha;
+    }
+
+    /** A3.12 floating labels: world-anchored texts already projected to screen pixels by the renderer. */
+    private static void buildLabels(float[] v, int[] idx, int[] cursor, List<ScreenLabel> labels) {
+        float prevAlpha = alphaScale;
+        for (ScreenLabel l : labels) {
+            if (l.alpha() <= 0f || l.text().isEmpty()) continue;
+            int tw = textWidth(l.text(), 13);
+            alphaScale = prevAlpha * l.alpha();
+            emitText(v, idx, cursor, l.text(), Math.round(l.x() - tw / 2f), Math.round(l.y() - 7f),
+                    13, l.r(), l.g(), l.b());
+        }
+        alphaScale = prevAlpha;
+    }
+
     // ---- 1. Top Status Bar ----
 
     private static void buildTopBar(float[] v, int[] idx, int[] cursor, int sw, int sh,
-                                    FarmState farm, InputState input, long nowMillis) {
+                                    FarmState farm, InputState input, long nowMillis,
+                                    HudMotion motion) {
         int barY = 14;
         int barH = 38;
 
@@ -239,7 +309,10 @@ public final class HudBuilder {
         emitBorder(v, idx, cursor, coinX, barY, coinW, barH, 2, 0.25f, 0.30f, 0.38f);
         emitDiamond(v, idx, cursor, coinX + 18, barY + 19, 10, 1.0f, 0.82f, 0.15f);
         emitDiamond(v, idx, cursor, coinX + 18, barY + 19, 5, 0.85f, 0.65f, 0.10f);
-        emitText(v, idx, cursor, "$" + farm.coins, coinX + 36, barY + 11, 15, 1.0f, 0.88f, 0.25f);
+        // A3.12: the tick-up display value when motion is active (seeded equal to the balance on
+        // load, so this never differs from farm.coins except mid-animation).
+        emitText(v, idx, cursor, "$" + (motion != null ? motion.displayedCoins() : farm.coins),
+                coinX + 36, barY + 11, 15, 1.0f, 0.88f, 0.25f);
 
         // --- LEVEL & XP PANEL (Top Center-Left) ---
         int xpX = 180, xpW = 230;
@@ -251,8 +324,8 @@ public final class HudBuilder {
         // XP Progress Bar Trough
         int pTroughX = xpX + 76, pTroughY = barY + 12, pTroughW = 144, pTroughH = 14;
         emitRect(v, idx, cursor, pTroughX, pTroughY, pTroughW, pTroughH, 0.14f, 0.16f, 0.20f);
-        // XP Fill
-        float xpProgress = (farm.xp % 100) / 100.0f;
+        // XP Fill (A3.12: eased fraction when motion is active; snaps on level wrap)
+        float xpProgress = motion != null ? motion.xpFraction() : (farm.xp % 100) / 100.0f;
         int fillW = (int) (pTroughW * Math.min(1.0f, Math.max(0.05f, xpProgress)));
         emitRect(v, idx, cursor, pTroughX, pTroughY, fillW, pTroughH, 0.20f, 0.82f, 0.35f);
         emitBorder(v, idx, cursor, pTroughX, pTroughY, pTroughW, pTroughH, 1, 0.35f, 0.40f, 0.48f);
@@ -401,7 +474,7 @@ public final class HudBuilder {
     // ---- 3. Bottom-Center: Hotbar + Quick Controls Legend ----
 
     private static void buildHotbarAndControls(float[] v, int[] idx, int[] cursor, int sw, int sh,
-                                               InputState input, FarmState farm) {
+                                               InputState input, FarmState farm, HudMotion motion) {
         int startX = hotbarStartX(sw);
         int startY = hotbarStartY(sh);
 
@@ -444,6 +517,18 @@ public final class HudBuilder {
             String label = slotLabel(i);
             emitCenteredText(v, idx, cursor, label, sx, startY + 52, SLOT_W, 16, 11,
                     active ? 1.0f : 0.80f, active ? 0.95f : 0.82f, active ? 0.35f : 0.85f);
+
+            // A3.12 slot pulse: a gold flash overlay that decays to exactly zero over ~200 ms
+            // when the tool is chosen by key (1-5) or hotbar click. One quad, motion-only.
+            if (motion != null) {
+                float pu = motion.slotPulse(i);
+                if (pu > 0f) {
+                    float prevAlpha = alphaScale;
+                    alphaScale = prevAlpha * pu * 0.35f;
+                    emitRect(v, idx, cursor, sx, startY, SLOT_W, SLOT_H, 1.0f, 0.85f, 0.25f);
+                    alphaScale = prevAlpha;
+                }
+            }
         }
     }
 
@@ -740,17 +825,18 @@ public final class HudBuilder {
         // ArrayIndexOutOfBoundsException mid-frame. Fail loudly with exact numbers instead. One
         // int compare per quad, no allocation; the element name isn't available this deep, so the
         // quad's screen position is the cheap hint.
-        if (cursor[0] + 36 > MAX_BUILD_FLOATS) {
-            throw new IllegalStateException("HUD exceeds quad budget: emitted " + (cursor[0] / 36)
+        if (cursor[0] + 4 * FarmMeshBuilder.VERTEX_FLOATS > MAX_BUILD_FLOATS) {
+            throw new IllegalStateException("HUD exceeds quad budget: emitted " + (cursor[0] / (4 * FarmMeshBuilder.VERTEX_FLOATS))
                     + "/" + MAX_HUD_QUADS + " quads, next at (" + x0 + "," + y0 + ")"
                     + " — re-measure with HudBuilderTest's saturation tests before raising the cap");
         }
         int base = cursor[0] / FarmMeshBuilder.VERTEX_FLOATS;
         int vc = cursor[0];
+        int vf = FarmMeshBuilder.VERTEX_FLOATS;
         putV(v, vc, x0, y0, r, g, b);
-        putV(v, vc + 9, x1, y1, r, g, b);
-        putV(v, vc + 18, x2, y2, r, g, b);
-        putV(v, vc + 27, x3, y3, r, g, b);
+        putV(v, vc + vf, x1, y1, r, g, b);
+        putV(v, vc + 2 * vf, x2, y2, r, g, b);
+        putV(v, vc + 3 * vf, x3, y3, r, g, b);
 
         int ic = cursor[1];
         idx[ic] = base;
@@ -760,13 +846,23 @@ public final class HudBuilder {
         idx[ic + 4] = base + 1;
         idx[ic + 5] = base + 3;
 
-        cursor[0] += 36;
+        cursor[0] += 4 * FarmMeshBuilder.VERTEX_FLOATS;
         cursor[1] += 6;
     }
 
+    /**
+     * A3.12 motion context read by {@link #putV}: a global alpha multiplier (intro fade, toast /
+     * label / pulse fades) and a y-offset (bottom-row intro slide). Set at the top of EVERY build
+     * call — with no motion they are exactly 1.0 / 0, so the static HUD is byte-identical to the
+     * pre-motion one. Single-threaded by construction: builds never nest or run concurrently.
+     */
+    private static float alphaScale = 1f;
+    private static float ySlide = 0f;
+
+    /** Single vertex write point for HUD quads: alpha and slide come from the motion context. */
     private static void putV(float[] v, int o, float x, float y, float r, float g, float b) {
         v[o] = x;
-        v[o + 1] = y;
+        v[o + 1] = y + ySlide;
         v[o + 2] = 0.0f;
         v[o + 3] = r;
         v[o + 4] = g;
@@ -774,6 +870,7 @@ public final class HudBuilder {
         v[o + 6] = 0.0f;
         v[o + 7] = 0.0f;
         v[o + 8] = 1.0f;
+        v[o + 9] = alphaScale;
     }
 
     // ---- Vector Segment Font Renderer ----

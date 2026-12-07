@@ -42,6 +42,24 @@ class SetDressingBuilderTest {
                 "quads=" + quads(mesh) + " budget=" + SetDressingBuilder.MAX_DRESSING_QUADS);
     }
 
+    /**
+     * A3 alpha-channel pin: dressing and emissive windows are opaque geometry, so every vertex's
+     * trailing alpha lane must be exactly 1.0 — the scene/HUD pipelines blend by src-alpha now,
+     * and any sub-1.0 write here would make fence posts/trees/barn translucent.
+     */
+    @Test
+    void dressingAndWindowsWriteOpaqueAlpha() {
+        FarmState farm = new FarmState(8, 8, 500);
+        float[][] meshes = {SetDressingBuilder.build(farm).vertices(),
+                SetDressingBuilder.buildWindows(farm, 1f).vertices()};
+        for (float[] v : meshes) {
+            assertEquals(0, v.length % FarmMeshBuilder.VERTEX_FLOATS);
+            for (int i = 9; i < v.length; i += FarmMeshBuilder.VERTEX_FLOATS) {
+                assertEquals(1.0f, v[i], "dressing/window vertex alpha must be opaque 1.0");
+            }
+        }
+    }
+
     @Test
     void scatterStaysOutsideFenceAndClearOfProps() {
         FarmState farm = new FarmState(8, 8, 500);

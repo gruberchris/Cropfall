@@ -16,7 +16,7 @@ class FarmMeshBuilderTest {
         farm.plant(0, 0, CropType.WHEAT, 0);
         var mesh = FarmMeshBuilder.build(farm, -1, -1, 0);
 
-        // Vertices must be multiples of 4 quads * 9 floats
+        // Vertices must be multiples of 4 vertices * VERTEX_FLOATS floats (pos+rgb+normal+alpha)
         assertEquals(0, mesh.vertices().length % (4 * FarmMeshBuilder.VERTEX_FLOATS));
         // Indices must be multiples of 6 (2 triangles per quad)
         assertEquals(0, mesh.indices().length % 6);
@@ -292,11 +292,38 @@ class FarmMeshBuilderTest {
     /** Fills every EffectManager pool slot so emit() writes its full worst-case quad budget. */
     private static EffectManager fullyActiveEffects(long nowMillis) {
         EffectManager effects = new EffectManager();
-        // Each spawnHarvest adds 1 badge + 8 particles; 64 calls saturate both pools (256 / 64).
-        for (int i = 0; i < 64; i++) {
-            effects.spawnHarvest(i * 0.01f, i * 0.02f, 1, 1, nowMillis);
+        // Saturate both pools exactly: 20 harvest bursts (160 particles) + 8 water splashes
+        // (96 particles and all 6 ripple rings) fill the 256-slot particle pool and ring pool.
+        for (int i = 0; i < 20; i++) {
+            effects.spawnHarvest(i * 0.01f, i * 0.02f, nowMillis);
+        }
+        for (int i = 0; i < 8; i++) {
+            effects.spawnWaterSplash(i * 0.05f, i * 0.05f, nowMillis);
         }
         return effects;
+    }
+
+    /**
+     * A3 alpha-channel pin: scene geometry AND effect particles are opaque, so every vertex's
+     * trailing alpha lane must be exactly 1.0 — the pipelines blend by src-alpha now and any
+     * sub-1.0 write would make crops/soil/particles translucent. (Ripple rings are the one
+     * intentional sub-1.0 writer; they are not spawned here.)
+     */
+    @Test
+    void sceneAndEffectGeometryWritesOpaqueAlpha() {
+        FarmState farm = new FarmState(4, 4, 500);
+        farm.plow(0, 0);
+        farm.plant(0, 0, CropType.WHEAT, 0);
+        long now = 1_000L;
+        EffectManager effects = new EffectManager();
+        for (int i = 0; i < 4; i++) {
+            effects.spawnHarvest(i * 0.1f, 0f, now); // particles only — opaque cubes
+        }
+        var mesh = FarmMeshBuilder.build(farm, 0, 0, -1, -1, effects, null, now);
+        assertEquals(0, mesh.vertices().length % FarmMeshBuilder.VERTEX_FLOATS);
+        for (int i = 9; i < mesh.vertices().length; i += FarmMeshBuilder.VERTEX_FLOATS) {
+            assertEquals(1.0f, mesh.vertices()[i], "scene/effect vertex alpha must be opaque 1.0");
+        }
     }
 
     /**
@@ -331,9 +358,9 @@ class FarmMeshBuilderTest {
     }
 
     /**
-     * Regression: the old flat +400 effect slack was below what the pools can write (2240 quads),
-     * so a small farm with saturated effects would throw ArrayIndexOutOfBoundsException mid-frame.
-     * A tiny farm with every pool slot active must build cleanly within the corrected budget.
+     * Regression: the old flat +400 effect slack was below what the pools can write, so a small
+     * farm with saturated effects would throw ArrayIndexOutOfBoundsException mid-frame. A tiny
+     * farm with every pool slot active must build cleanly within the corrected budget.
      */
     @Test
     void tinyFarmWithFullEffectsDoesNotOverflow() {

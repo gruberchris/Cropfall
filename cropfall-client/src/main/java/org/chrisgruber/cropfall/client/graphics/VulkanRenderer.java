@@ -304,6 +304,7 @@ import org.lwjgl.vulkan.VkVertexInputBindingDescription;
 import org.lwjgl.vulkan.VkViewport;
 import org.chrisgruber.cropfall.client.engine.InputState;
 import org.chrisgruber.cropfall.client.ui.HudBuilder;
+import org.chrisgruber.cropfall.client.ui.HudMotion;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -484,6 +485,12 @@ public final class VulkanRenderer implements Renderer {
     private int shotH;
     private int renderCalls = 0;
     private boolean screenshotDone = false;
+
+    /** Wall-clock nanos of the first rendered frame; gates --screenshot until UI animations settle. */
+    private long firstRenderNanos = 0;
+
+    /** How long after the first frame before --screenshot may fire (covers the A3.12 intro fade). */
+    private static final long SCREENSHOT_SETTLE_NANOS = 1_500_000_000L;
 
     @Override
     public void requestScreenshot(String path) {
@@ -1393,10 +1400,14 @@ public final class VulkanRenderer implements Renderer {
                         .binding(0)
                         .stride(VERTEX_FLOATS * Float.BYTES)
                         .inputRate(org.lwjgl.vulkan.VK10.VK_VERTEX_INPUT_RATE_VERTEX);
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(3, stack);
+                // A3 alpha channel: the vertex format's trailing float (offset 9*4=36 B) is a new
+                // location-3 attribute. Opaque geometry writes 1.0; motion-driven HUD quads, labels
+                // and ripple rings write less and blend via the attachment state below.
+                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(4, stack);
                 attrs.get(0).binding(0).location(0).format(VK_FORMAT_R32G32B32_SFLOAT).offset(0);
                 attrs.get(1).binding(0).location(1).format(VK_FORMAT_R32G32B32_SFLOAT).offset(3 * Float.BYTES);
                 attrs.get(2).binding(0).location(2).format(VK_FORMAT_R32G32B32_SFLOAT).offset(6 * Float.BYTES);
+                attrs.get(3).binding(0).location(3).format(org.lwjgl.vulkan.VK12.VK_FORMAT_R32_SFLOAT).offset(9 * Float.BYTES);
                 VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
                         .pVertexBindingDescriptions(binding)
@@ -1431,7 +1442,17 @@ public final class VulkanRenderer implements Renderer {
                         .stencilTestEnable(false);
                 VkPipelineColorBlendAttachmentState.Buffer blendAttachment =
                         VkPipelineColorBlendAttachmentState.calloc(1, stack)
-                                .blendEnable(false)
+                                // A3 alpha blending: standard src-over. Every opaque emitter writes
+                                // alpha 1.0, so scene/dressing pixels are unchanged; only motion-driven
+                                // HUD quads, floating labels and ripple rings actually blend. Both the
+                                // scene and HUD pipelines are created from this same attachment state.
+                                .blendEnable(true)
+                                .srcColorBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_SRC_ALPHA)
+                                .dstColorBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+                                .colorBlendOp(org.lwjgl.vulkan.VK10.VK_BLEND_OP_ADD)
+                                .srcAlphaBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_ONE)
+                                .dstAlphaBlendFactor(org.lwjgl.vulkan.VK10.VK_BLEND_FACTOR_ZERO)
+                                .alphaBlendOp(org.lwjgl.vulkan.VK10.VK_BLEND_OP_ADD)
                                 .colorWriteMask(VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
                                         | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
                 VkPipelineColorBlendStateCreateInfo colorBlend = VkPipelineColorBlendStateCreateInfo.calloc(stack)
@@ -1526,11 +1547,13 @@ public final class VulkanRenderer implements Renderer {
                         .inputRate(org.lwjgl.vulkan.VK10.VK_VERTEX_INPUT_RATE_VERTEX);
                 // The shadow vertex stage consumes only location 0 (position); the extra
                 // attribute descriptions are ignored by the shader, which keeps one shared
-                // vertex buffer layout for every mesh-drawing pipeline.
-                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(3, stack);
+                // vertex buffer layout for every mesh-drawing pipeline. Descriptions must still
+                // match the buffer's real stride/offsets (A3: trailing alpha at 9*4 B).
+                VkVertexInputAttributeDescription.Buffer attrs = VkVertexInputAttributeDescription.calloc(4, stack);
                 attrs.get(0).binding(0).location(0).format(VK_FORMAT_R32G32B32_SFLOAT).offset(0);
                 attrs.get(1).binding(0).location(1).format(VK_FORMAT_R32G32B32_SFLOAT).offset(3 * Float.BYTES);
                 attrs.get(2).binding(0).location(2).format(VK_FORMAT_R32G32B32_SFLOAT).offset(6 * Float.BYTES);
+                attrs.get(3).binding(0).location(3).format(org.lwjgl.vulkan.VK12.VK_FORMAT_R32_SFLOAT).offset(9 * Float.BYTES);
                 VkPipelineVertexInputStateCreateInfo vertexInput = VkPipelineVertexInputStateCreateInfo.calloc(stack)
                         .sType(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO)
                         .pVertexBindingDescriptions(binding)
@@ -2013,9 +2036,30 @@ public final class VulkanRenderer implements Renderer {
 
     // ---- per-frame ----
 
+    /**
+     * A3.12: projects every live floating label from world space into swapchain pixels for the HUD
+     * pass. Labels behind the camera (clip w &lt;= 0) are skipped — drawing them mirrored would put
+     * "+1 WHEAT" over the wrong plot. Returns null when there is nothing to draw so build() can
+     * skip the label section entirely.
+     */
+    private List<HudBuilder.ScreenLabel> projectLabels(HudMotion motion, Matrix4f vp) {
+        if (motion == null) return null;
+        int n = motion.activeLabelCount();
+        if (n == 0) return null;
+        List<HudBuilder.ScreenLabel> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            float[] px = Camera.projectToScreen(motion.labelWx(i), motion.labelWy(i), motion.labelWz(i),
+                    vp, swapchainW, swapchainH);
+            if (px == null) continue; // behind the camera
+            out.add(new HudBuilder.ScreenLabel(motion.labelText(i), px[0], px[1],
+                    motion.labelR(i), motion.labelG(i), motion.labelB(i), motion.labelAlpha(i)));
+        }
+        return out.isEmpty() ? null : out;
+    }
+
     @Override
     public void render(FarmState farm, Camera camera, InputState input, EffectManager effects,
-                       int fbW, int fbH, int selX, int selZ, long nowMillis) {
+                       HudMotion motion, int fbW, int fbH, int selX, int selZ, long nowMillis) {
         if (framebufferResized || fbW != swapchainW || fbH != swapchainH) {
             framebufferResized = false;
             recreateSwapchain();
@@ -2043,15 +2087,20 @@ public final class VulkanRenderer implements Renderer {
             ensureDressingUploaded(farm);
             int hoverX = (input != null) ? input.hoverX : -1;
             int hoverZ = (input != null) ? input.hoverZ : -1;
+            // Hoisted above the HUD build: A3.12 floating labels are projected with this exact
+            // view-projection (the same one pickRay inverts), so a label sits on its plot no
+            // matter how the camera moves. Swapchain dims, not framebuffer dims — the HUD lays
+            // out and is rasterized in swapchain space.
+            float aspect = (float) swapchainW / Math.max(1, swapchainH);
+            Matrix4f mvp = camera.viewProjection(aspect);
             var mesh3D = FarmMeshBuilder.build(farm, selX, selZ, hoverX, hoverZ, effects,
                     cropAnim.activeGhosts(nowMillis), nowMillis);
             var meshHud = (input != null)
-                    ? HudBuilder.build(swapchainW, swapchainH, farm, input, nowMillis)
+                    ? HudBuilder.build(swapchainW, swapchainH, farm, input, nowMillis,
+                            motion, projectLabels(motion, mvp))
                     : null;
             uploadCombinedMesh(mesh3D, meshHud);
 
-            float aspect = (float) swapchainW / Math.max(1, swapchainH);
-            Matrix4f mvp = camera.viewProjection(aspect);
             float[] m = new float[16];
             mvp.get(m);
             DayLighting lighting = calculateDayLighting(nowMillis);
@@ -2182,7 +2231,15 @@ public final class VulkanRenderer implements Renderer {
             epb.put(windSeconds).put(0.0f).put(0.0f).put(0.0f);
 
             renderCalls++;
-            boolean doShot = screenshotPath != null && !screenshotDone && renderCalls >= 20;
+            if (renderCalls == 1) firstRenderNanos = System.nanoTime();
+            // The screenshot aid must capture a SETTLED UI: A3.12's intro fade runs ~0.6 s of
+            // session time, and at high frame rates the old "frame 20" gate fired mid-fade — the
+            // PNG caught a half-transparent HUD that looks like a blending bug but is just the
+            // animation in progress. Wall-clock settle time bounds it at any frame rate (session
+            // dt is clamped to <= 0.1 s/frame, so session time never runs ahead of wall time).
+            boolean settled = System.nanoTime() - firstRenderNanos >= SCREENSHOT_SETTLE_NANOS;
+            boolean doShot = screenshotPath != null && !screenshotDone
+                    && renderCalls >= 20 && settled;
             if (doShot) {
                 log.info("SHOT frame: imageIndex={} renderPass=0x{} fb=0x{} img=0x{} pipe=0x{} idxCount={} extent={}x{}",
                         imageIndex, Long.toHexString(postRenderPass),

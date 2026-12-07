@@ -65,6 +65,29 @@ class ShaderLoaderTest {
     }
 
     /**
+     * A3 alpha-channel pin: the vertex format carries a trailing per-vertex alpha (lane 9, so
+     * VERTEX_FLOATS == 10 and VulkanRenderer binds it at location 3 / offset 36 B). Both scene
+     * stages must declare and forward it, and the fragment stage must output it as outColor.w in
+     * BOTH branches — dropping it silently disables every A3 fade (toasts/labels/rings/intro).
+     */
+    @Test
+    void alphaChannelIsPinnedAcrossStagesAndFormat() {
+        assertEquals(10, FarmMeshBuilder.VERTEX_FLOATS,
+                "vertex format must stay pos(3)+rgb(3)+normal(3)+alpha(1)");
+        assertTrue(ShaderLoader.VERT_GLSL.contains("layout(location = 3) in float inAlpha;"),
+                "scene vertex stage must read the alpha attribute at location 3");
+        assertTrue(ShaderLoader.VERT_GLSL.contains("vAlpha = inAlpha;"),
+                "scene vertex stage must forward alpha to the fragment stage");
+        assertTrue(ShaderLoader.FRAG_GLSL.contains("layout(location = 3) in float vAlpha;"),
+                "scene fragment stage must consume the forwarded alpha");
+        // HUD pass-through branch and lit branch both output vec4(..., vAlpha).
+        assertTrue(ShaderLoader.FRAG_GLSL.contains("outColor = vec4(srgbToLinear(vColor), vAlpha);"),
+                "HUD branch must output vertex alpha");
+        assertTrue(ShaderLoader.FRAG_GLSL.contains("outColor = vec4(col, vAlpha);"),
+                "lit branch must output vertex alpha (ripple rings/particles fade through it)");
+    }
+
+    /**
      * Both sky stages must declare the SAME push block (Vulkan UB otherwise): the A2 cloudParams
      * vec4 is trailing in both, and VulkanRenderer.SKY_PUSH_BYTES must match the 128 B total.
      */

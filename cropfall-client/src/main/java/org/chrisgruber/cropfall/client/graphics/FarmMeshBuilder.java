@@ -7,13 +7,17 @@ import org.chrisgruber.cropfall.common.sim.PlotState;
 
 /**
  * Builds triangle-list vertex data from the sim. Pure Java (no Vulkan) so it is unit-testable.
- * Vertex layout: pos.xyz (3) + color.rgb (3) + normal.xyz (3) = 9 floats per vertex.
+ * Vertex layout: pos.xyz (3) + color.rgb (3) + normal.xyz (3) + alpha (1) = 10 floats per vertex.
+ * The trailing alpha feeds the scene/HUD pipelines' blend state (A3): every opaque emitter writes
+ * exactly 1.0 so lit geometry is pixel-identical to the pre-alpha era; only motion-driven HUD
+ * elements, floating labels and water ripple rings write less.
  * Emits skirt, ground plots, and procedural low-poly 3D models for crops.
  */
 public final class FarmMeshBuilder {
     public static final float PITCH = 1.1f;
     public static final float PLOT_SIZE = 1.0f;
-    public static final int VERTEX_FLOATS = 9;
+    /** Floats per vertex: pos(3) + rgb(3) + normal(3) + alpha(1). Attribute offsets in VulkanRenderer. */
+    public static final int VERTEX_FLOATS = 10;
 
     /**
      * Worst-case quads one plot can emit: ground(1) + furrows(3, tilled only) + heaviest crop
@@ -96,7 +100,7 @@ public final class FarmMeshBuilder {
         int n = farm.width * farm.depth;
         // Per plot worst case: QUADS_PER_PLOT (ground + furrows + heaviest crop + selection ring).
         // Effects reserve the full pool budget only when an emitter is attached — the old flat +400
-        // slack was below what 256 particles + 64 badges can actually write (see EFFECT_QUAD_BUDGET).
+        // slack was below what the particle/ring pools can actually write (see EFFECT_QUAD_BUDGET).
         // Ghosts reserve their budget only on frames where echoes are live (the common case pays
         // nothing); MAX_SCENE_QUADS always counts them so the renderer buffers stay correct.
         boolean ghostsLive = ghosts != null && !ghosts.isEmpty();
@@ -809,6 +813,7 @@ public final class FarmMeshBuilder {
         cursor[1] += 6;
     }
 
+    /** Single vertex write point for the whole scene mesh: alpha is always 1.0 (opaque geometry). */
     private static void putVert(float[] v, int o,
                                 float x, float y, float z,
                                 float r, float g, float b,
@@ -822,5 +827,6 @@ public final class FarmMeshBuilder {
         v[o + 6] = nx;
         v[o + 7] = ny;
         v[o + 8] = nz;
+        v[o + 9] = 1.0f;
     }
 }
