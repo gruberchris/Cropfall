@@ -34,14 +34,15 @@ class FarmSessionTest {
         assertInstanceOf(FarmMessage.PlotUpdate.class, plowRes.get(0));
         assertEquals(PlotState.PLOWED, ((FarmMessage.PlotUpdate) plowRes.get(0)).state());
 
-        // 2. Plant Wheat
+        // 2. Plant Wheat (Tier-1 #2: planting consumes a held seed, not coins)
+        session.farm().seeds.add(CropType.WHEAT, 1);
         List<FarmMessage> plantRes = session.handleAction(
                 new FarmMessage.PlayerAction(0, 0, ActionType.PLANT, CropType.WHEAT), now);
         assertEquals(2, plantRes.size());
         FarmMessage.PlotUpdate plotUp = (FarmMessage.PlotUpdate) plantRes.get(0);
         assertEquals(PlotState.GROWING, plotUp.state());
         assertEquals(CropType.WHEAT, plotUp.crop());
-        assertEquals(190, ((FarmMessage.BalanceUpdate) plantRes.get(1)).coins());
+        assertEquals(200, ((FarmMessage.BalanceUpdate) plantRes.get(1)).coins()); // seeds replaced the coin charge
 
         // 3. Water
         List<FarmMessage> waterRes = session.handleAction(
@@ -60,15 +61,16 @@ class FarmSessionTest {
         assertEquals(2, harvestRes.size());
         assertEquals(PlotState.PLOWED, ((FarmMessage.PlotUpdate) harvestRes.get(0)).state());
         // Harvest now yields inventory produce, not coins; balance is unchanged.
-        assertEquals(190, ((FarmMessage.BalanceUpdate) harvestRes.get(1)).coins());
+        assertEquals(200, ((FarmMessage.BalanceUpdate) harvestRes.get(1)).coins());
     }
 
     @Test
     void rejectsCheatingAndIllegalMoves() {
-        FarmSession session = new FarmSession("cheater", 3, 3, 5); // only 5 coins
+        FarmSession session = new FarmSession("cheater", 3, 3, 5); // deliberately poor
         long now = 1_000L;
+        session.farm().seeds.add(CropType.WHEAT, 2);
 
-        // Try planting on unplowed grass
+        // Try planting on unplowed grass (seeds held: the plot state must be the blocker)
         List<FarmMessage> r1 = session.handleAction(
                 new FarmMessage.PlayerAction(0, 0, ActionType.PLANT, CropType.WHEAT), now);
         assertInstanceOf(FarmMessage.ErrorMessage.class, r1.get(0));
@@ -76,10 +78,18 @@ class FarmSessionTest {
         // Plow plot
         session.handleAction(new FarmMessage.PlayerAction(0, 0, ActionType.PLOW, null), now);
 
-        // Try planting Wheat with only 5 coins (costs 10)
+        // Planting with an empty seed store is refused — coins are no longer the gate (Tier-1 #2)
+        session.farm().seeds.remove(CropType.WHEAT, 2);
         List<FarmMessage> r2 = session.handleAction(
                 new FarmMessage.PlayerAction(0, 0, ActionType.PLANT, CropType.WHEAT), now);
         assertInstanceOf(FarmMessage.ErrorMessage.class, r2.get(0));
+
+        // With a held seed the same plot plants — and even at 5 coins planting stays free
+        session.farm().seeds.add(CropType.WHEAT, 1);
+        List<FarmMessage> r2b = session.handleAction(
+                new FarmMessage.PlayerAction(0, 0, ActionType.PLANT, CropType.WHEAT), now);
+        assertEquals(PlotState.GROWING, ((FarmMessage.PlotUpdate) r2b.get(0)).state());
+        assertEquals(5, ((FarmMessage.BalanceUpdate) r2b.get(1)).coins());
 
         // Try out of bounds
         List<FarmMessage> r3 = session.handleAction(

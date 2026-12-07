@@ -80,6 +80,7 @@ class CropAnimTest {
     void harvestOfReadyCropSpawnsOneGhostThatExpires() {
         FarmState farm = new FarmState(2, 2, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         long readyAt = farm.plot(0, 0).readyAtMillis;
         farm.tick(readyAt + 100);
@@ -107,6 +108,7 @@ class CropAnimTest {
         CropAnim anim = new CropAnim();
         anim.update(farm, 0);
         farm.plow(0, 0);          // GRASS -> PLOWED: no crop, no ghost
+        farm.seeds.add(CropType.WHEAT, 1);
         farm.plant(0, 0, CropType.WHEAT, 10); // PLOWED -> GROWING: planting is not harvesting
         anim.update(farm, 20);
         assertTrue(anim.activeGhosts(20).isEmpty());
@@ -130,6 +132,7 @@ class CropAnimTest {
         for (int x = 0; x < farm.width; x++) {
             for (int z = 0; z < farm.depth; z++) {
                 farm.plow(x, z);
+                farm.seeds.add(CropType.WHEAT, 1);
                 farm.plant(x, z, CropType.WHEAT, 0);
             }
         }

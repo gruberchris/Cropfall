@@ -52,6 +52,7 @@ class FarmSaveTortureTest {
 
         FarmState farm = new FarmState(3, 3, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         farm.plant(0, 0, CropType.WHEAT, 1_000L);
         FarmSave.save(farm, slot, 1_000L);
 
@@ -94,6 +95,7 @@ class FarmSaveTortureTest {
         Path slot = dir.resolve("farm.save.json");
         FarmState farm = new FarmState(2, 2, 200);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         farm.plant(0, 0, CropType.WHEAT, 0L);
         FarmSave.save(farm, slot, 0L);
 

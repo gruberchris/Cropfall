@@ -41,12 +41,19 @@ class FarmSoakTest {
                 case PLOWED -> {
                     CropType[] crops = CropType.values();
                     CropType crop = crops[rng.nextInt(crops.length)];
-                    if (farm.level >= crop.requiredLevel && farm.coins >= crop.seedCost) {
-                        if (farm.plant(r, c, crop, nowMillis)) plantCount++;
+                    // Seeds replaced the coin charge: buy one when short (if affordable), then plant.
+                    if (farm.level >= crop.requiredLevel) {
+                        if (farm.seeds.count(crop) <= 0 && farm.coins >= crop.seedCost) {
+                            farm.buySeeds(crop, 1);
+                        }
+                        if (farm.seeds.count(crop) > 0) {
+                            if (farm.plant(r, c, crop, nowMillis)) plantCount++;
+                        }
                     }
                 }
                 case GROWING -> {
                     if (!p.watered) {
+                        if (farm.canWater <= 0) farm.refillCan(); // the player walks to the pond
                         if (farm.water(r, c, nowMillis)) waterCount++;
                     }
                 }
@@ -105,6 +112,10 @@ class FarmSoakTest {
             assertEquals(farm1.coins, farm2.coins);
             assertEquals(farm1.xp, farm2.xp);
             assertEquals(farm1.level, farm2.level);
+            assertEquals(farm1.canWater, farm2.canWater); // v4 state must stay in lockstep too
+            for (CropType crop : CropType.values()) {
+                assertEquals(farm1.seeds.count(crop), farm2.seeds.count(crop));
+            }
         }
 
         for (int r = 0; r < 6; r++) {
@@ -124,11 +135,20 @@ class FarmSoakTest {
             case 0 -> farm.plow(r, c);
             case 1 -> {
                 CropType crop = CropType.values()[r % CropType.values().length];
-                if (farm.level >= crop.requiredLevel && farm.coins >= crop.seedCost) {
-                    farm.plant(r, c, crop, now);
+                // Mirror the soak test's seed economy: buy one when short, then plant.
+                if (farm.level >= crop.requiredLevel) {
+                    if (farm.seeds.count(crop) <= 0 && farm.coins >= crop.seedCost) {
+                        farm.buySeeds(crop, 1);
+                    }
+                    if (farm.seeds.count(crop) > 0) {
+                        farm.plant(r, c, crop, now);
+                    }
                 }
             }
-            case 2 -> farm.water(r, c, now);
+            case 2 -> {
+                if (farm.canWater <= 0) farm.refillCan(); // the player walks to the pond
+                farm.water(r, c, now);
+            }
             case 3 -> farm.harvest(r, c, now);
         }
     }

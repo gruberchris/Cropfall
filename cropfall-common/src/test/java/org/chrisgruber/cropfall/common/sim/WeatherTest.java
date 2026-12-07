@@ -42,6 +42,7 @@ class WeatherTest {
     void rainTopsMoistureAndBoostsGrowth() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         
@@ -69,6 +70,7 @@ class WeatherTest {
     void droughtDoublesMoistureDecay() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         
@@ -89,6 +91,7 @@ class WeatherTest {
         // Reset and tick same interval in DROUGHT weather (48h mark).
         farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         p = farm.plot(0, 0);
         p.readyAtMillis = Long.MAX_VALUE / 4;
@@ -119,7 +122,8 @@ class WeatherTest {
             // Fresh farm each trial.
             farm = new FarmState(4, 4, 100);
             farm.plow(0, 0);
-            assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+            farm.seeds.add(CropType.WHEAT, 1);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
             Plot p = farm.plot(0, 0);
             
             // Fast-forward to READY state.

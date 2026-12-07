@@ -15,6 +15,7 @@ class FertilizerTest {
         
         // Plow and plant.
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         
         // Can't fertilize without bags.
@@ -37,6 +38,7 @@ class FertilizerTest {
     void fertilizedCropYieldsHighQuality() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         
         // Fast-forward to READY.
@@ -47,6 +49,7 @@ class FertilizerTest {
         // Actually, once READY we can't fertilize anymore (state != GROWING). Let's fertilize before ticking.
         farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         farm.fertilizerBags = 1;
         assertTrue(farm.fertilize(0, 0));
@@ -67,6 +70,7 @@ class FertilizerTest {
     void unfertilizedCropYieldsNormalQuality() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         
         long readyTime = CropType.WHEAT.growTimeSeconds * 1000L;
@@ -127,9 +131,11 @@ class FertilizerTest {
         
         // Plant wheat in both.
         farmNormal.plow(0, 0);
+        farmNormal.seeds.add(CropType.WHEAT, 1);
         assertTrue(farmNormal.plant(0, 0, CropType.WHEAT, 0));
         
         farmFertilized.plow(0, 0);
+        farmFertilized.seeds.add(CropType.WHEAT, 1);
         assertTrue(farmFertilized.plant(0, 0, CropType.WHEAT, 0));
         farmFertilized.fertilizerBags = 1;
         assertTrue(farmFertilized.fertilize(0, 0));
@@ -154,6 +160,7 @@ class FertilizerTest {
     void fertilizerFlagResetsOnHarvest() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         farm.fertilizerBags = 1;
         assertTrue(farm.fertilize(0, 0));
@@ -196,6 +203,7 @@ class FertilizerTest {
 
         // The bought bag is usable end-to-end: fertilize consumes it.
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         assertTrue(farm.fertilize(0, 0));
         assertEquals(0, farm.fertilizerBags);

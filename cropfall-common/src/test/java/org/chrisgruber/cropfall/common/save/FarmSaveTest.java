@@ -17,6 +17,7 @@ class FarmSaveTest {
         Path slot = dir.resolve("farm.save.json");
         FarmState farm = new FarmState(3, 3, 200);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         farm.plant(0, 0, CropType.WHEAT, 0);
         FarmSave.save(farm, slot, 0);
         assertTrue(java.nio.file.Files.exists(slot));
@@ -43,9 +44,11 @@ class FarmSaveTest {
         FarmState farm = new FarmState(3, 2, 100);
         farm.level = 2; // CARROT requires level 2
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         assertTrue(farm.water(0, 0, 0)); // wet plot with partial moisture after one tick
         assertTrue(farm.plow(1, 0));
+        farm.seeds.add(CropType.CARROT, 1);
         assertTrue(farm.plant(1, 0, CropType.CARROT, 0)); // dry GROWING plot
         long savedAt = 20_000L;
         farm.tick(savedAt);
@@ -77,6 +80,7 @@ class FarmSaveTest {
         // re-derive the mirror from moisture and ignore whatever the file claims.
         FarmState farm = new FarmState(2, 1, 100);
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         assertTrue(farm.water(0, 0, 0)); // wet plot; plot (1,0) stays dry GRASS
         SaveData data = SaveData.from(farm, 1_000L);
@@ -99,6 +103,7 @@ class FarmSaveTest {
         FarmState farm = new FarmState(2, 2, 100);
         long plantedAt = 1_000_000L;
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, plantedAt));
         Plot p = farm.plot(0, 0);
         // Park ripening so the crop stays GROWING across the whole offline gap.
@@ -140,6 +145,7 @@ class FarmSaveTest {
         Path slot = dir.resolve("farm.save.json");
         FarmState farm = new FarmState(2, 1, 100);
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // nominal readyAt = 60_000
         assertTrue(farm.water(0, 0, 0)); // wet soil -> near-nominal growth pace
         SaveData corrupt = SaveData.from(farm, Long.MAX_VALUE); // absurd future-dated save point
@@ -183,6 +189,7 @@ class FarmSaveTest {
         Path slot = dir.resolve("farm.save.json");
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
 
@@ -212,6 +219,7 @@ class FarmSaveTest {
         Path slot = dir.resolve("farm.save.json");
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
 

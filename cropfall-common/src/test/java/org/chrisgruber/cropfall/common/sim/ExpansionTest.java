@@ -37,6 +37,7 @@ class ExpansionTest {
         FarmState farm = new FarmState(6, 4, 10_000);
         farm.level = 3;
         assertTrue(farm.plow(2, 1));
+        farm.seeds.add(CropType.CARROT, 1);
         assertTrue(farm.plant(2, 1, CropType.CARROT, 1_000));
         assertTrue(farm.water(2, 1, 1_000));
         farm.tick(2_000); // partial moisture decay on the GROWING plot
@@ -145,6 +146,7 @@ class ExpansionTest {
         FarmState farm = new FarmState(4, 4, 500);
         farm.level = 3;
         assertTrue(farm.plow(1, 1));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(1, 1, CropType.WHEAT, 0));
         assertTrue(farm.water(1, 1, 0));
         farm.tick(1_000); // partial moisture on the GROWING plot
