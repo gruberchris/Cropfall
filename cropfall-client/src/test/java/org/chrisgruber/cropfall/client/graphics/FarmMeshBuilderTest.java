@@ -13,6 +13,7 @@ class FarmMeshBuilderTest {
     void meshLayoutAndIndices() {
         FarmState farm = new FarmState(4, 4, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         farm.plant(0, 0, CropType.WHEAT, 0);
         var mesh = FarmMeshBuilder.build(farm, -1, -1, 0);
 
@@ -51,6 +52,7 @@ class FarmMeshBuilderTest {
             FarmState farm = new FarmState(2, 2, 500);
             farm.level = 10;
             farm.plow(0, 0);
+            farm.seeds.add(crop, 1); // planting consumes a held seed now
             boolean planted = farm.plant(0, 0, crop, 0);
             assertTrue(planted, "Should plant " + crop + " at level 10");
 
@@ -83,6 +85,7 @@ class FarmMeshBuilderTest {
     void wateredSoilIsDarker() {
         FarmState farm = new FarmState(2, 2, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         farm.plant(0, 0, CropType.WHEAT, 0);
         float[] dryColor = FarmMeshBuilder.groundColor(farm.plot(0, 0), 0, false);
         boolean watered = farm.water(0, 0, 0);
@@ -97,6 +100,7 @@ class FarmMeshBuilderTest {
     void soilDarkensContinuouslyWithMoisture() {
         FarmState farm = new FarmState(2, 2, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
 
@@ -138,6 +142,7 @@ class FarmMeshBuilderTest {
         // A READY plot freezes its moisture at ripening (decay only runs while GROWING); that
         // residual must NOT read as wet soil — ripe crops on dark "wet" ground would mislead.
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         assertTrue(farm.water(0, 0, 0));
@@ -277,6 +282,7 @@ class FarmMeshBuilderTest {
         // Stress the budget: a full farm of ready wheat (heaviest crop geometry) must not overflow
         FarmState big = new FarmState(20, 20, 10_000_000);
         big.level = 10;
+        big.seeds.add(CropType.WHEAT, 400); // every plot plants one held seed
         for (int x = 0; x < 20; x++) {
             for (int z = 0; z < 20; z++) {
                 big.plow(x, z);
@@ -313,6 +319,7 @@ class FarmMeshBuilderTest {
     void sceneAndEffectGeometryWritesOpaqueAlpha() {
         FarmState farm = new FarmState(4, 4, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         farm.plant(0, 0, CropType.WHEAT, 0);
         long now = 1_000L;
         EffectManager effects = new EffectManager();
@@ -335,6 +342,7 @@ class FarmMeshBuilderTest {
     @Test
     void maxSizeFarmWithFullEffectsStaysWithinSceneBudget() {
         FarmState farm = new FarmState(FarmState.MAX_FARM_SIZE, FarmState.MAX_FARM_SIZE, 1_000_000);
+        farm.seeds.add(CropType.WHEAT, FarmState.MAX_FARM_SIZE * FarmState.MAX_FARM_SIZE); // one held seed per plot
         for (int x = 0; x < farm.width; x++) {
             for (int z = 0; z < farm.depth; z++) {
                 assertTrue(farm.plow(x, z));
@@ -419,6 +427,7 @@ class FarmMeshBuilderTest {
     void moisturePipAndSparklesTrackMoistureOnGrowingCrops() {
         FarmState farm = new FarmState(2, 2, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         long t = 1_000L; // well inside GROWING (wheat takes 60 s)
 
@@ -449,6 +458,7 @@ class FarmMeshBuilderTest {
     void plantPopScalesGeometryWithoutChangingQuadCount() {
         FarmState farm = new FarmState(2, 2, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
 
         // Inside the plant-pop window vs. well outside it: same crop, same quad count.
@@ -472,6 +482,7 @@ class FarmMeshBuilderTest {
         int baseline = quads(FarmMeshBuilder.build(new FarmState(2, 2, 500), -1, -1, -1, -1, null, null, 0L));
 
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         long readyAt = farm.plot(0, 0).readyAtMillis;
         farm.tick(readyAt + 100);
@@ -502,6 +513,7 @@ class FarmMeshBuilderTest {
     void cropPopScaleDerivesFromPersistedTimestamps() {
         FarmState farm = new FarmState(2, 2, 500);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 1_000L));
 
         // GROWING: plant pop window keyed off plantedAtMillis.

@@ -22,6 +22,7 @@ class WitherWatcherTest {
         if (farm.plot(x, z).state == PlotState.GRASS) {
             assertTrue(farm.plow(x, z));
         }
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(x, z, CropType.WHEAT, plantAt));
         assertTrue(farm.water(x, z, plantAt)); // nominal growth pace: readyAt stays exact
         farm.tick(farm.plot(x, z).readyAtMillis);
@@ -68,6 +69,7 @@ class WitherWatcherTest {
         // A GROWING crop whose (future) wither stamp is inside the window must stay silent:
         // only READY plots are about to die.
         assertTrue(farm.plow(1, 1));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(1, 1, CropType.WHEAT, 0));
         Plot growing = farm.plot(1, 1);
         assertTrue(watcher.poll(farm, growing.witherAtMillis - 10_000).isEmpty(),

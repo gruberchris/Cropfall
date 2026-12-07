@@ -17,6 +17,7 @@ class WateringCanTest {
     private static FarmState growingFarm() {
         FarmState farm = new FarmState(2, 2, 100);
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed now
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         p.readyAtMillis = Long.MAX_VALUE / 4;

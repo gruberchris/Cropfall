@@ -35,24 +35,29 @@ public final class HudBuilder {
      * wrong (measured baseline is 855). Then 2048 -> 3584 for the A3.12 motion layers, which add
      * a bounded but large worst case on top of the static HUD: TOAST_MAX toasts x (backing +
      * TOAST_MAX_CHARS text) plus LABEL_MAX floating labels x LABEL_MAX_CHARS plus SLOT_COUNT slot
-     * pulses — the vector font costs up to 7 quads per character ('Q'), so motion alone can reach
-     * ~1300. Measured worst cases — all pinned by HudBuilderTest's saturation tests, which any
-     * future HUD addition must re-run and re-measure against:
+     * pulses — the vector font costs up to 7 quads per character ('Q'). Then 3584 -> 5120 with
+     * Tier-1 #2, which both grew the static HUD (seed-shop section in the sell panel, seed-count
+     * line on the seed card) and exposed that the motion pin had never measured toast geometry at
+     * all: a just-pushed toast sits at fade-in alpha 0 and zero-alpha toasts are skipped, so the
+     * saturation test must age the motion state before building (see its javadoc). Measured worst
+     * cases — all pinned by HudBuilderTest's saturation tests, which any future HUD addition must
+     * re-run and re-measure against:
      * <ul>
      *   <li>Honest reachable state (static HUD) — 64x64 farm, coins 12,345,678, level 99, ACT tool
      *       + PUMPKIN seed card, GROWING+NEEDS-WATER inspector at (63,63), sell panel with every
-     *       crop row — emits <b>1786</b> quads.</li>
+     *       crop row and the full seed shelf — emits <b>2105</b> quads.</li>
      *   <li>Absurd long-session numbers (static HUD) — coins 9,999,999,999 + stacks of 999,999 —
-     *       emit <b>1902</b>.</li>
-     *   <li>Motion worst case — the absurd skeleton plus max-length 'Q'-glyph toasts/labels and
-     *       all slot pulses live — emits <b>3198</b>; 3584 leaves ~12% headroom over it.</li>
+     *       emit <b>2347</b>.</li>
+     *   <li>Motion worst case — the absurd skeleton plus max-length 'Q'-glyph toasts/labels (aged
+     *       past toast fade-in so they actually paint) and all slot pulses live — emits
+     *       <b>4761</b>; 5120 leaves ~7.5% headroom over it.</li>
      * </ul>
      * (Tier-1 #1 added the watering-can gauge: a constant +77 quads across every case.)
      * Overflow can no longer surface as a raw ArrayIndexOutOfBoundsException: {@link #emitQuad2D}
      * tripwires with exact counts. Public because VulkanRenderer sizes its fixed buffers from this
      * plus {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
      */
-    public static final int MAX_HUD_QUADS = 3584;
+    public static final int MAX_HUD_QUADS = 5120;
 
     /** Float capacity of one build's vertex array ({@link #MAX_HUD_QUADS} quads); the tripwire bound. */
     private static final int MAX_BUILD_FLOATS = MAX_HUD_QUADS * 4 * FarmMeshBuilder.VERTEX_FLOATS;
@@ -136,18 +141,25 @@ public final class HudBuilder {
     private static final int SELL_PAD = 6;
     /** Vertical gap between the panel bottom and the quick-controls legend strip top. */
     private static final int SELL_PANEL_GAP = 6;
+    /** Gap separating the seed-shop section from the fertilizer buy row above it. */
+    static final int SEED_SECTION_GAP = 4;
+    /** Height of the "SEED SHOP" section header strip inside the panel. */
+    static final int SEED_HEADER_H = 18;
 
     /** One clickable produce row: crop plus its top y (row spans [y, y + {@link #SELL_ROW_H})). */
     record SellRow(CropType crop, int y) {}
 
     /**
      * Full sell-panel geometry for one (screenW, screenH, farm) snapshot. Shared by the painter
-     * and {@link #hitTestSellPanel} so pixels and hit regions can never drift apart. Rows exist
-     * only for crops with stock, in CropType ordinal order; {@code sellAllY} is -1 when the barn
-     * is empty (no rows, no sell-all row — just the message body). The fertilizer buy row always
-     * exists ({@code buyFertY}): buying supplies is independent of holding produce.
+     * and {@link #hitTestSellPanel} so pixels and hit regions can never drift apart. Produce rows
+     * exist only for crops with stock, in CropType ordinal order; {@code sellAllY} is -1 when the
+     * barn is empty (no rows, no sell-all row — just the message body). The fertilizer buy row
+     * always exists ({@code buyFertY}): buying supplies is independent of holding produce. The
+     * seed-shop section ({@code seedHeaderY} + one {@code seedRows} entry per CropType, ordinal
+     * order) always exists too — seeds are the planting input, never optional (Tier-1 #2).
      */
-    record SellPanelLayout(int x, int y, int w, int h, List<SellRow> rows, int sellAllY, int buyFertY) {}
+    record SellPanelLayout(int x, int y, int w, int h, List<SellRow> rows, int sellAllY, int buyFertY,
+                           int seedHeaderY, List<SellRow> seedRows) {}
 
     /** Computes the panel layout. On very short screens the top clamps at y=58 (below the status bar). */
     static SellPanelLayout sellPanelLayout(int screenW, int screenH, FarmState farm) {
@@ -157,12 +169,14 @@ public final class HudBuilder {
         for (CropType crop : CropType.values()) {
             if (farm.inventory.count(crop) > 0) held.add(crop);
         }
+        int nSeeds = CropType.values().length; // one seed row per crop, always present
         int contentTop; // first row's y; title bar plus a 2px seam above it
         int h;
         if (held.isEmpty()) {
-            h = SELL_TITLE_H + 56 + SELL_ROW_H; // message body + fertilizer buy row
+            h = SELL_TITLE_H + 56 + SELL_ROW_H + SEED_SECTION_GAP + SEED_HEADER_H + nSeeds * SELL_ROW_H;
         } else {
-            h = SELL_TITLE_H + 2 + (held.size() + 2) * SELL_ROW_H + SELL_PAD; // rows + sell-all + buy
+            h = SELL_TITLE_H + 2 + (held.size() + 2) * SELL_ROW_H
+                    + SEED_SECTION_GAP + SEED_HEADER_H + nSeeds * SELL_ROW_H + SELL_PAD;
         }
         int bottom = hotbarStartY(screenH) - 24 /* legend strip */ - SELL_PANEL_GAP;
         int y = Math.max(58, bottom - h);
@@ -174,24 +188,33 @@ public final class HudBuilder {
         int sellAllY = held.isEmpty() ? -1 : contentTop + held.size() * SELL_ROW_H;
         // Empty barn: the buy row sits just below the two message lines (which end ~TITLE+40).
         int buyFertY = held.isEmpty() ? y + SELL_TITLE_H + 46 : sellAllY + SELL_ROW_H;
-        return new SellPanelLayout(x, y, w, h, rows, sellAllY, buyFertY);
+        // Seed shop: header strip under the fertilizer row, then one row per crop in ordinal order.
+        int seedHeaderY = buyFertY + SELL_ROW_H + SEED_SECTION_GAP;
+        List<SellRow> seedRows = new ArrayList<>();
+        CropType[] all = CropType.values();
+        for (int i = 0; i < nSeeds; i++) {
+            seedRows.add(new SellRow(all[i], seedHeaderY + SEED_HEADER_H + i * SELL_ROW_H));
+        }
+        return new SellPanelLayout(x, y, w, h, rows, sellAllY, buyFertY, seedHeaderY, seedRows);
     }
 
     /** What a click while the panel is open means. */
     public enum SellClickAction {
         /** Outside the panel: dismiss it (the click itself is swallowed — no world action). */
         OUTSIDE_PANEL,
-        /** Inside the panel but not on a row (title bar / padding): ignore. */
+        /** Inside the panel but not on a row (title bar / padding / seed header): ignore. */
         DEAD_ZONE,
         /** On a produce row: sell that crop's whole stack at market price. */
         SELL_CROP,
         /** On the sell-all row: sell everything held. */
         SELL_ALL,
         /** On the fertilizer buy row: purchase one bag at {@link FarmState#FERTILIZER_BAG_PRICE}. */
-        BUY_FERTILIZER
+        BUY_FERTILIZER,
+        /** On a seed-shop row: purchase one packet ({@link FarmState#SEED_PACKET_SIZE} seeds). */
+        BUY_SEEDS
     }
 
-    /** Result of {@link #hitTestSellPanel}; {@code crop} is null unless action is SELL_CROP. */
+    /** Result of {@link #hitTestSellPanel}; {@code crop} is null unless action is SELL_CROP or BUY_SEEDS. */
     public record SellClick(SellClickAction action, CropType crop) {}
 
     /** Maps a cursor position to a sell-panel click using the same layout the painter uses. */
@@ -210,6 +233,11 @@ public final class HudBuilder {
         }
         if (my >= l.buyFertY() && my < l.buyFertY() + SELL_ROW_H) {
             return new SellClick(SellClickAction.BUY_FERTILIZER, null);
+        }
+        for (SellRow row : l.seedRows()) {
+            if (my >= row.y() && my < row.y() + SELL_ROW_H) {
+                return new SellClick(SellClickAction.BUY_SEEDS, row.crop());
+            }
         }
         return new SellClick(SellClickAction.DEAD_ZONE, null);
     }
@@ -451,15 +479,22 @@ public final class HudBuilder {
         CropType crop = input.crop;
         emitText(v, idx, cursor, crop.displayName.toUpperCase(), cardX + 12, cardY + 28, 15, 1.0f, 0.88f, 0.25f);
 
-        // Crop Cost & Level Requirement
-        String info = "$" + crop.seedCost + " | LVL " + crop.requiredLevel;
-        emitText(v, idx, cursor, info, cardX + 12, cardY + 50, 11, 0.75f, 0.82f, 0.90f);
+        // Level requirement & held-seed count (Tier-1 #2): planting consumes seeds bought at the
+        // market [S], so this is the supply readout for the selected crop. Red at zero — an empty
+        // seed store is a hard planting blocker, not a nudge. Size 10 keeps even a three-digit
+        // count clear of the mini icon (which starts at x+160).
+        long seedCount = farm.seeds.count(crop);
+        String info = "LVL " + crop.requiredLevel + " | SEEDS:" + seedCount;
+        emitText(v, idx, cursor, info, cardX + 12, cardY + 48, 10,
+                seedCount > 0 ? 0.75f : 0.95f,
+                seedCount > 0 ? 0.82f : 0.45f,
+                seedCount > 0 ? 0.90f : 0.35f);
 
         // Fertilizer bag count: the always-visible supply readout for [F] (buy more in the market
-        // panel [S]). Green when stocked, dim gray at zero — a nudge, not an alarm. Sits between
-        // the cost line (ends ~+98) and the mini icon (starts ~+154); realistic bag counts fit.
+        // panel [S]). Green when stocked, dim gray at zero — a nudge, not an alarm. Second line so
+        // the seed count above keeps the full width; ends at +71, inside the card's 2px border.
         String bags = "BAGS:" + farm.fertilizerBags;
-        emitText(v, idx, cursor, bags, cardX + 104, cardY + 51, 10,
+        emitText(v, idx, cursor, bags, cardX + 12, cardY + 62, 9,
                 farm.fertilizerBags > 0 ? 0.45f : 0.45f,
                 farm.fertilizerBags > 0 ? 0.90f : 0.50f,
                 farm.fertilizerBags > 0 ? 0.55f : 0.60f);
@@ -767,8 +802,9 @@ public final class HudBuilder {
                     l.x(), l.y() + SELL_TITLE_H + 8, l.w(), 16, 13, 0.65f, 0.70f, 0.80f);
             emitCenteredText(v, idx, cursor, "[H] HARVEST READY CROPS FIRST",
                     l.x(), l.y() + SELL_TITLE_H + 30, l.w(), 14, 10, 0.45f, 0.55f, 0.68f);
-            // The buy row still shows with an empty barn: supplies are independent of produce.
+            // The buy rows still show with an empty barn: supplies are independent of produce.
             emitFertilizerBuyRow(v, idx, cursor, l, farm);
+            emitSeedShopSection(v, idx, cursor, l, farm);
             return;
         }
 
@@ -815,6 +851,7 @@ public final class HudBuilder {
                 l.x() + 6, allY, l.w() - 12, SELL_ROW_H - 2, 12, 1.0f, 0.85f, 0.30f);
 
         emitFertilizerBuyRow(v, idx, cursor, l, farm);
+        emitSeedShopSection(v, idx, cursor, l, farm);
     }
 
     /**
@@ -835,6 +872,45 @@ public final class HudBuilder {
         emitCenteredText(v, idx, cursor, label,
                 l.x() + 6, y, l.w() - 12, SELL_ROW_H - 2, 12,
                 affordable ? 0.55f : 0.45f, affordable ? 0.95f : 0.50f, affordable ? 0.60f : 0.45f);
+    }
+
+    /**
+     * Tier-1 #2 seed shop: a small header strip plus one buy row per CropType (always all of
+     * them — seeds are the planting input, so the shelf never empties of options). Each row shows
+     * the crop icon, name, packet price ({@link FarmState#SEED_PACKET_SIZE} x seedCost) and held
+     * count; the border/text dim when coins cannot afford the packet. Clicking maps to
+     * {@link SellClickAction#BUY_SEEDS} with the row's crop via {@link #hitTestSellPanel}.
+     */
+    private static void emitSeedShopSection(float[] v, int[] idx, int[] cursor,
+                                            SellPanelLayout l, FarmState farm) {
+        // Header strip: dim gold label on the panel backdrop, left-aligned like the title bar's.
+        emitText(v, idx, cursor, "SEED SHOP", l.x() + 10, l.seedHeaderY() + 4, 10, 0.85f, 0.70f, 0.30f);
+
+        for (SellRow row : l.seedRows()) {
+            long packetCost = (long) FarmState.SEED_PACKET_SIZE * row.crop().seedCost;
+            boolean affordable = farm.coins >= packetCost;
+            int y = row.y();
+            emitRect(v, idx, cursor, l.x() + 6, y, l.w() - 12, SELL_ROW_H - 2, 0.10f, 0.13f, 0.16f);
+            emitBorder(v, idx, cursor, l.x() + 6, y, l.w() - 12, SELL_ROW_H - 2, 1,
+                    affordable ? 0.30f : 0.26f, affordable ? 0.55f : 0.32f, affordable ? 0.75f : 0.40f);
+            emitMiniCropIcon(v, idx, cursor, row.crop(), l.x() + 22, y + SELL_ROW_H / 2 - 1);
+
+            String name = row.crop().displayName.toUpperCase();
+            int tx = l.x() + 36;
+            emitText(v, idx, cursor, name, tx, y + 7, 12, 1.0f, 0.88f, 0.25f);
+            tx += textWidth(name, 12) + 10;
+
+            String price = "x" + FarmState.SEED_PACKET_SIZE + " $" + packetCost;
+            emitText(v, idx, cursor, price, tx, y + 7, 12,
+                    affordable ? 0.60f : 0.45f, affordable ? 0.85f : 0.50f, affordable ? 1.00f : 0.60f);
+
+            // Held count right-aligned: the supply readout that tells the player when to restock.
+            String held = "HELD:" + farm.seeds.count(row.crop());
+            emitText(v, idx, cursor, held, l.x() + l.w() - 12 - textWidth(held, 12), y + 7, 12,
+                    farm.seeds.count(row.crop()) > 0 ? 0.55f : 0.95f,
+                    farm.seeds.count(row.crop()) > 0 ? 0.85f : 0.40f,
+                    farm.seeds.count(row.crop()) > 0 ? 1.00f : 0.35f);
+        }
     }
 
     // ---- 2D Primitive Emitters ----

@@ -397,6 +397,7 @@ public final class FarmGame {
                 case SELL_CROP -> sellCropAtMarket(click.crop());
                 case SELL_ALL -> sellEverythingAtMarket();
                 case BUY_FERTILIZER -> buyFertilizerAtMarket();
+                case BUY_SEEDS -> buySeedsAtMarket(click.crop());
             }
             updateTitle();
             return;
@@ -539,6 +540,8 @@ public final class FarmGame {
                 if (acted) {
                     successSound = SoundId.PLANT;
                     effects.spawnPlantLeaves(cx, cz, now);
+                } else {
+                    toastIfNoSeeds(p, input.crop); // Tier-1 #2: name the blocker when it was seeds
                 }
             }
             case WATER -> {
@@ -579,6 +582,8 @@ public final class FarmGame {
                         if (acted) {
                             successSound = SoundId.PLANT;
                             effects.spawnPlantLeaves(cx, cz, now);
+                        } else {
+                            toastIfNoSeeds(p, input.crop); // Tier-1 #2: same seed feedback as PLANT tool
                         }
                     }
                     case GROWING -> {
@@ -711,6 +716,39 @@ public final class FarmGame {
             sound.play(SoundId.DENIED);
             log.info("fertilizer purchase refused: costs {} coins, have {}",
                     FarmState.FERTILIZER_BAG_PRICE, farm.coins);
+        }
+    }
+
+    /**
+     * Tier-1 #2: buys one seed packet ({@link FarmState#SEED_PACKET_SIZE} seeds) of {@code crop}
+     * from the market panel's seed shop. Same transaction pattern as {@link #buyFertilizerAtMarket}:
+     * SELL chime on success, DENIED plus a logged reason when short on coins.
+     */
+    private void buySeedsAtMarket(CropType crop) {
+        if (farm.buySeeds(crop, FarmState.SEED_PACKET_SIZE)) {
+            sound.play(SoundId.SELL);
+            log.info("bought {}x {} seeds for {} coins: {} held",
+                    FarmState.SEED_PACKET_SIZE, crop.displayName,
+                    (long) FarmState.SEED_PACKET_SIZE * crop.seedCost, farm.seeds.count(crop));
+        } else {
+            sound.play(SoundId.DENIED);
+            log.info("seed purchase refused: {}x {} costs {} coins, have {}",
+                    FarmState.SEED_PACKET_SIZE, crop.displayName,
+                    (long) FarmState.SEED_PACKET_SIZE * crop.seedCost, farm.coins);
+        }
+    }
+
+    /**
+     * Tier-1 #2 feedback for a refused planting: when the plot was plantable in every other
+     * respect (PLOWED, level gate passed) and the ONLY blocker was an empty seed store, say so —
+     * the generic DENIED buzz alone does not teach where seeds come from. Safe after the failed
+     * call: plant() mutates nothing on any refusal path, so {@code p} still shows pre-action state.
+     */
+    private void toastIfNoSeeds(Plot p, CropType crop) {
+        if (farm.seeds.count(crop) <= 0 && p.state == PlotState.PLOWED
+                && crop.requiredLevel <= farm.level) {
+            motion.pushToast("NO " + crop.displayName.toUpperCase()
+                    + " SEEDS - BUY AT MARKET [S]");
         }
     }
 

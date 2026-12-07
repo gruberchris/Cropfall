@@ -25,8 +25,10 @@ import org.chrisgruber.cropfall.common.sim.PlotState;
  *       with optional {@code "quality": "NORMAL"|"HIGH"} field (defaults to NORMAL when absent for 
  *       v2 compatibility). Also persists {@code fertilizerBags} count at the top level.</li>
  *   <li><b>v4</b>: adds the watering-can water level ({@code canWater}, 0..CAN_CAPACITY; values
- *       outside that range are clamped on load). Older files migrate to a FULL can — the mechanic
- *       arrives with old saves already stocked, never punishing progress.</li>
+ *       outside that range are clamped on load) and a {@code seeds} list of seed-packet counts
+ *       (same tolerant entry shape as the produce inventory; the quality field is ignored — seeds
+ *       are always NORMAL). Older files migrate to a FULL can and an EMPTY seed store — the
+ *       mechanics arrive with old saves stocked/wallet-ready, never punishing progress.</li>
  * </ul>
  *
  * <p>Farm expansion ({@link FarmState#expand()}) needs NO schema change: {@code width}/{@code depth}
@@ -61,6 +63,12 @@ public final class SaveData {
      * a full can via the version check in {@link #toFarmState}.
      */
     public int canWater = FarmState.CAN_CAPACITY;
+    /**
+     * Seed-packet counts held by the player, v4 only. Same entry shape as {@link #inventory}
+     * (the quality field is ignored on load — seeds are always NORMAL). Absent/null in older or
+     * hand-edited files -> empty seed store after load.
+     */
+    public List<InventoryEntryDto> seeds = new ArrayList<>();
 
     public static final class PlotDto {
         public int x;
@@ -134,6 +142,17 @@ public final class SaveData {
                 s.inventory.add(e);
             }
         }
+        // v4: seed packets, same deterministic ordinal order and zero-omission as produce. The
+        // quality field stays null — seeds have no quality tier and the loader ignores it anyway.
+        for (CropType crop : CropType.values()) {
+            long held = farm.seeds.count(crop);
+            if (held > 0) {
+                InventoryEntryDto e = new InventoryEntryDto();
+                e.crop = crop.name();
+                e.units = held;
+                s.seeds.add(e);
+            }
+        }
         return s;
     }
 
@@ -194,6 +213,16 @@ public final class SaveData {
                     }
                 }
                 farm.inventory.add(crop, quality, e.units);
+            }
+        }
+        // v4: load the seed store with the same tolerance as produce (unknown crop names and
+        // non-positive units skipped; explicit JSON null tolerated). Pre-v4 files simply have no
+        // seeds key, leaving the store empty — the player buys packets with existing coins.
+        if (version >= 4 && seeds != null) {
+            for (InventoryEntryDto e : seeds) {
+                CropType crop = parseCrop(e.crop);
+                if (crop == null || e.units <= 0) continue;
+                farm.seeds.add(crop, e.units); // always NORMAL: the quality field is ignored here
             }
         }
         return farm;

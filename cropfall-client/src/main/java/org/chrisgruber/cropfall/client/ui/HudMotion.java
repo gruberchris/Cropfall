@@ -30,8 +30,12 @@ public final class HudMotion {
     public static final int TOAST_MAX = 4;
     /** Lifetime of one toast, including its fade-in/out (seconds). */
     public static final float TOAST_LIFETIME_S = 3.8f;
-    /** Toast text is truncated to this many characters (bounds the worst-case quad cost). */
-    public static final int TOAST_MAX_CHARS = 30;
+    /**
+     * Toast text is truncated to this many characters (bounds the worst-case quad cost). 40 keeps
+     * every shipped message intact — the longest are "CAN EMPTY - CLICK THE POND TO REFILL" (36)
+     * and "NO &lt;CROP&gt; SEEDS - BUY AT MARKET [S]" (35 with PUMPKIN).
+     */
+    public static final int TOAST_MAX_CHARS = 40;
 
     /** Hotbar slot pulse duration in seconds; intensity decays linearly to exactly zero. */
     public static final float SLOT_PULSE_S = 0.2f;

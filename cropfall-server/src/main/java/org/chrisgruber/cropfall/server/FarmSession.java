@@ -69,8 +69,9 @@ public final class FarmSession {
                     failureReason = "No crop specified for PLANT action";
                 } else if (farm.level < crop.requiredLevel) {
                     failureReason = "Crop requires level " + crop.requiredLevel + " (current: " + farm.level + ")";
-                } else if (farm.coins < crop.seedCost) {
-                    failureReason = "Insufficient coins to plant " + crop.displayName + " (needs " + crop.seedCost + ")";
+                } else if (farm.seeds.count(crop) <= 0) {
+                    // Tier-1 #2: planting consumes held seeds bought at the market, not coins.
+                    failureReason = "No " + crop.displayName + " seeds held - buy packets at the market";
                 } else {
                     success = farm.plant(x, z, crop, nowMillis);
                     if (!success) failureReason = "Plot cannot be planted (current state: " + farm.plot(x, z).state + ")";

@@ -9,8 +9,9 @@ class FarmStateTest {
         FarmState farm = new FarmState(4, 4, 100);
         assertTrue(farm.plow(1, 1));
         assertFalse(farm.plow(1, 1));
+        farm.seeds.add(CropType.WHEAT, 1); // planting consumes a held seed, not coins
         assertTrue(farm.plant(1, 1, CropType.WHEAT, 0));
-        assertEquals(90, farm.coins);
+        assertEquals(100, farm.coins); // seeds replaced the coin charge
         // Keep the soil wet so the crop grows at nominal pace.
         assertTrue(farm.water(1, 1, 0));
         farm.tick(59_000);
@@ -20,7 +21,7 @@ class FarmStateTest {
         assertEquals(PlotState.READY, farm.plot(1, 1).state);
         long units = farm.harvest(1, 1, 60_000);
         assertEquals(1, units); // harvest returns units harvested, not coins
-        assertEquals(90, farm.coins); // no direct coin conversion anymore
+        assertEquals(100, farm.coins); // no direct coin conversion anymore
         assertEquals(1, farm.inventory.count(CropType.WHEAT));
         assertEquals(PlotState.PLOWED, farm.plot(1, 1).state);
     }
@@ -29,10 +30,11 @@ class FarmStateTest {
     void harvestStillGrantsXpButNotCoins() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
-        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // coins 90 after seed cost
+        farm.seeds.add(CropType.WHEAT, 1);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // coins untouched: seeds replaced the charge
         farm.tick(60_000);
         assertEquals(1, farm.harvest(0, 0, 60_000));
-        assertEquals(90, farm.coins); // harvest no longer converts yield to coins
+        assertEquals(100, farm.coins); // harvest no longer converts yield to coins
         assertEquals(10, farm.xp); // xpReward behavior preserved
         assertEquals(1, farm.level);
     }
@@ -41,14 +43,15 @@ class FarmStateTest {
     void sellConvertsProduceToCoins() {
         FarmState farm = new FarmState(2, 2, 50);
         farm.plow(0, 0);
-        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // coins 40
+        farm.seeds.add(CropType.WHEAT, 1);
+        assertTrue(farm.plant(0, 0, CropType.WHEAT, 0)); // coins stay 50
         farm.tick(60_000);
         assertEquals(1, farm.harvest(0, 0, 60_000));
-        assertEquals(40, farm.coins);
+        assertEquals(50, farm.coins);
 
         long earned = farm.sell(CropType.WHEAT, 1, 25);
         assertEquals(25, earned);
-        assertEquals(65, farm.coins); // price * units added
+        assertEquals(75, farm.coins); // price * units added
         assertEquals(0, farm.inventory.count(CropType.WHEAT));
     }
 
@@ -56,19 +59,20 @@ class FarmStateTest {
     void sellMoreThanOwnedFailsCleanly() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         farm.tick(60_000);
         farm.harvest(0, 0, 60_000); // 1 wheat in inventory
 
         assertEquals(0, farm.sell(CropType.WHEAT, 2, 25)); // not enough stock
-        assertEquals(90, farm.coins); // unchanged (plant cost only)
+        assertEquals(100, farm.coins); // unchanged (planting no longer costs coins)
         assertEquals(1, farm.inventory.count(CropType.WHEAT)); // nothing removed
 
         assertEquals(0, farm.sell(CropType.CARROT, 1, 60)); // own none at all
-        assertEquals(90, farm.coins);
+        assertEquals(100, farm.coins);
         assertEquals(0, farm.sell(CropType.WHEAT, 0, 25)); // zero units is a no-op
         assertEquals(0, farm.sell(CropType.WHEAT, -1, 25)); // negative rejected
-        assertEquals(90, farm.coins);
+        assertEquals(100, farm.coins);
 
         assertEquals(25, farm.sell(CropType.WHEAT, 1, 25)); // exact stock still sellable after failures
     }
@@ -77,6 +81,7 @@ class FarmStateTest {
     void witherAfterGraceAndClear() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         farm.plant(0, 0, CropType.WHEAT, 0);
         long witherAt = 60_000 + FarmState.WITHER_GRACE_SECONDS * 1000L;
         farm.tick(witherAt - 1);
@@ -91,7 +96,8 @@ class FarmStateTest {
     void levelGatingAndWatering() {
         FarmState farm = new FarmState(2, 2, 1000);
         farm.plow(0, 0);
-        assertFalse(farm.plant(0, 0, CropType.PUMPKIN, 0));
+        assertFalse(farm.plant(0, 0, CropType.PUMPKIN, 0)); // level gate fires before any seed check
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         // Watering tops moisture to max instead of the old one-shot timestamp speedup.
         assertTrue(farm.water(0, 0, 1000));

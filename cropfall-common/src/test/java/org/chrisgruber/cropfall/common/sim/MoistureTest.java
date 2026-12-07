@@ -19,6 +19,7 @@ class MoistureTest {
     void moistureDecaysMonotonicallyAndClamps() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         parkRipening(p);
@@ -49,7 +50,9 @@ class MoistureTest {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0); // wet plot
         farm.plow(1, 0); // dry plot
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(1, 0, CropType.WHEAT, 0));
         Plot wet = farm.plot(0, 0);
         Plot dry = farm.plot(1, 0);
@@ -77,6 +80,7 @@ class MoistureTest {
     void reWateringTopsUpAfterDecay() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         parkRipening(p);
@@ -101,6 +105,7 @@ class MoistureTest {
 
         farm.plow(0, 0);
         assertFalse(farm.water(0, 0, 0), "plowed-but-unplanted soil cannot be watered");
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         assertTrue(farm.water(0, 0, 0));
         assertFalse(farm.water(0, 0, 0), "saturated soil is a no-op");
@@ -115,6 +120,7 @@ class MoistureTest {
     void offlineProgressDecaysMoistureAndRespectsWitherGrace() {
         FarmState farm = new FarmState(2, 2, 100);
         farm.plow(0, 0);
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         assertTrue(farm.water(0, 0, 0));
@@ -128,6 +134,7 @@ class MoistureTest {
         // A crop left dry offline ripens on schedule and only withers after the full grace.
         FarmState farm2 = new FarmState(2, 2, 100);
         farm2.plow(0, 0);
+        farm2.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm2.plant(0, 0, CropType.WHEAT, 0)); // never watered -> dry soil
         Plot q = farm2.plot(0, 0);
         long nominalReady = q.readyAtMillis;   // plant + growTime
@@ -146,6 +153,7 @@ class MoistureTest {
     void harvestResetsSoilMoistureToExactlyZero() {
         FarmState farm = new FarmState(2, 2, 100);
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         assertTrue(farm.water(0, 0, 0));
@@ -166,6 +174,7 @@ class MoistureTest {
     void clearingWitheredPlotAlsoResetsSoilMoisture() {
         FarmState farm = new FarmState(2, 2, 100);
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         assertTrue(farm.water(0, 0, 0));
@@ -191,6 +200,7 @@ class MoistureTest {
         Path slot = dir.resolve("farm.save.json");
         FarmState farm = new FarmState(2, 2, 100);
         assertTrue(farm.plow(0, 0));
+        farm.seeds.add(CropType.WHEAT, 1);
         assertTrue(farm.plant(0, 0, CropType.WHEAT, 0));
         Plot p = farm.plot(0, 0);
         assertTrue(farm.water(0, 0, 0));
