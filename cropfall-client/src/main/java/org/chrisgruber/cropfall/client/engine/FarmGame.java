@@ -58,6 +58,7 @@ import org.chrisgruber.cropfall.client.engine.InputState.Tool;
 import org.chrisgruber.cropfall.client.graphics.Camera;
 import org.chrisgruber.cropfall.client.graphics.FarmMeshBuilder;
 import org.chrisgruber.cropfall.client.graphics.Renderer;
+import org.chrisgruber.cropfall.client.graphics.SetDressingBuilder;
 import org.chrisgruber.cropfall.client.graphics.VulkanRenderer;
 import org.chrisgruber.cropfall.common.save.FarmSave;
 import org.chrisgruber.cropfall.common.sim.CropType;
@@ -75,8 +76,9 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Engine loop: GLFW input + fixed-step sim (20 Hz) + damped orbit camera + Vulkan render each frame.
- * Controls: 1-5 tools, C cycle crop, S sell panel, E expand farm, click select+apply, Tab cycle,
- * Space act, H harvest-all, M toggle ambient music, arrows orbit, +/- zoom, R reset cam, Esc quit.
+ * Controls: 1-5 tools, C cycle crop, S sell panel, E expand farm, click select+apply, click pond
+ * refill can, Tab cycle, Space act, H harvest-all, M toggle ambient music, arrows orbit, +/- zoom,
+ * R reset cam, Esc quit.
  */
 public final class FarmGame {
     private static final Logger log = LoggerFactory.getLogger(FarmGame.class);
@@ -427,6 +429,12 @@ public final class FarmGame {
         float[] ray = camera.pickRay(mx, my, fbW, fbH);
         float[] ground = Camera.intersectGround(ray);
         if (ground == null) return;
+        // Tier-1 #1: clicking the pond refills the watering can — location-based, works with any
+        // tool, and deliberately does NOT touch the plot selection (the click is off-grid).
+        if (SetDressingBuilder.pointInPond(farm, ground[0], ground[1])) {
+            refillCanAtPond();
+            return;
+        }
         int[] plot = FarmMeshBuilder.worldToPlot(farm, ground[0], ground[1]);
         if (plot == null) return;
         input.selX = plot[0];
@@ -538,6 +546,8 @@ public final class FarmGame {
                 if (acted) {
                     successSound = SoundId.WATER;
                     effects.spawnWaterSplash(cx, cz, now);
+                } else {
+                    toastIfCanEmpty(p); // Tier-1 #1: name the blocker when it was the empty can
                 }
             }
             case HARVEST -> {
@@ -576,6 +586,8 @@ public final class FarmGame {
                         if (acted) {
                             successSound = SoundId.WATER;
                             effects.spawnWaterSplash(cx, cz, now);
+                        } else {
+                            toastIfCanEmpty(p); // Tier-1 #1: same empty-can feedback as the WATER tool
                         }
                     }
                     case READY, WITHERED -> {
@@ -699,6 +711,35 @@ public final class FarmGame {
             sound.play(SoundId.DENIED);
             log.info("fertilizer purchase refused: costs {} coins, have {}",
                     FarmState.FERTILIZER_BAG_PRICE, farm.coins);
+        }
+    }
+
+    /**
+     * Tier-1 #1 pond interaction: a click on the pond (see {@link SetDressingBuilder#pointInPond})
+     * refills the watering can. A real refill gets the WATER cue plus a splash at the pond itself;
+     * an already-full can just acknowledges with UI_CLICK so the player knows the click landed.
+     */
+    private void refillCanAtPond() {
+        if (farm.refillCan()) {
+            sound.play(SoundId.WATER);
+            SetDressingBuilder.PondRect pond = SetDressingBuilder.pondRect(farm);
+            effects.spawnWaterSplash(pond.cx(), pond.cz(), System.currentTimeMillis());
+            log.info("watering can refilled at the pond: {}/{}", farm.canWater, FarmState.CAN_CAPACITY);
+        } else {
+            sound.play(SoundId.UI_CLICK); // already full: acknowledge, nothing changed
+        }
+    }
+
+    /**
+     * Tier-1 #1 feedback for a refused watering: when the plot was otherwise waterable (GROWING,
+     * below max moisture) and the ONLY blocker was an empty can, say so — the generic DENIED buzz
+     * alone does not teach where to refill. Safe after the failed call: water() mutates nothing
+     * on any refusal path, so {@code p} still shows the pre-action state.
+     */
+    private void toastIfCanEmpty(Plot p) {
+        if (farm.canWater <= 0 && p.state == PlotState.GROWING
+                && p.moisture < FarmState.MOISTURE_MAX) {
+            motion.pushToast("CAN EMPTY - CLICK THE POND TO REFILL");
         }
     }
 

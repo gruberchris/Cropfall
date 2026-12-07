@@ -24,6 +24,9 @@ import org.chrisgruber.cropfall.common.sim.PlotState;
  *   <li><b>v3</b>: adds per-plot {@code fertilized} boolean and quality-aware inventory entries 
  *       with optional {@code "quality": "NORMAL"|"HIGH"} field (defaults to NORMAL when absent for 
  *       v2 compatibility). Also persists {@code fertilizerBags} count at the top level.</li>
+ *   <li><b>v4</b>: adds the watering-can water level ({@code canWater}, 0..CAN_CAPACITY; values
+ *       outside that range are clamped on load). Older files migrate to a FULL can — the mechanic
+ *       arrives with old saves already stocked, never punishing progress.</li>
  * </ul>
  *
  * <p>Farm expansion ({@link FarmState#expand()}) needs NO schema change: {@code width}/{@code depth}
@@ -52,6 +55,12 @@ public final class SaveData {
     public List<InventoryEntryDto> inventory = new ArrayList<>();
     /** Fertilizer bags held by player, v3 only. Absent in v1/v2 -> 0 after load. */
     public long fertilizerBags = 0;
+    /**
+     * Watering-can water level, v4 only. Absent in older files (Gson keeps this initializer) or
+     * out of range -> clamped into [0, {@link FarmState#CAN_CAPACITY}] on load; pre-v4 files get
+     * a full can via the version check in {@link #toFarmState}.
+     */
+    public int canWater = FarmState.CAN_CAPACITY;
 
     public static final class PlotDto {
         public int x;
@@ -86,6 +95,7 @@ public final class SaveData {
         s.level = farm.level;
         s.savedAtMillis = nowMillis;
         s.fertilizerBags = farm.fertilizerBags;
+        s.canWater = farm.canWater;
         for (int x = 0; x < farm.width; x++) {
             for (int z = 0; z < farm.depth; z++) {
                 Plot p = farm.plots[x][z];
@@ -138,6 +148,12 @@ public final class SaveData {
         if (version >= 3) {
             farm.fertilizerBags = Math.max(0, fertilizerBags);
         }
+        // v4: load the watering-can level. Pre-v4 files migrate to a FULL can (the mechanic
+        // arrives stocked, never punishing old saves); v4 values are clamped into range so a
+        // corrupt negative/oversized number can neither grant infinite water nor break the HUD.
+        farm.canWater = version >= 4
+                ? Math.max(0, Math.min(FarmState.CAN_CAPACITY, canWater))
+                : FarmState.CAN_CAPACITY;
         // Explicit JSON nulls overwrite the field initializers with null (Gson behavior), so both
         // collections are guarded: null plots -> constructor-default all-GRASS farm at saved
         // width/depth; null inventory -> empty. Tolerant load, not a .bak fallback trigger.

@@ -30,6 +30,8 @@ public final class SetDressingBuilder {
     /** Far ground reaches well past the camera far plane so the horizon reads as distant fields. */
     private static final float FAR_GROUND_MARGIN = 260.0f;
     private static final float POND_HALF = 1.9f;      // water surface half-size
+    /** Dirt rim ring width around the pond water (shared by the emitter and the click target). */
+    private static final float POND_RIM_W = 0.5f;
     private static final int TREE_COUNT = 10;
     private static final int ROCK_COUNT = 6;
     private static final int BUSH_COUNT = 8;
@@ -68,6 +70,17 @@ public final class SetDressingBuilder {
     /** Pond sits in the southeast apron band, clear of fence, gate path and barn. */
     public static PondRect pondRect(FarmState farm) {
         return new PondRect(plotHalfX(farm) + 5.2f, plotHalfZ(farm) + 4.6f, POND_HALF);
+    }
+
+    /**
+     * True when a world-space ground point lands on the pond — water surface OR its dirt rim —
+     * so any visibly-pond click counts as the watering-can refill target (Tier-1 #1). Pure and
+     * extent-derived like {@link #pondRect}: an expansion moves the pond and this follows.
+     */
+    public static boolean pointInPond(FarmState farm, float wx, float wz) {
+        PondRect pond = pondRect(farm);
+        float outer = pond.half() + POND_RIM_W;
+        return Math.abs(wx - pond.cx()) <= outer && Math.abs(wz - pond.cz()) <= outer;
     }
 
     /** Barn stands north of the fence, centered on X (the gate faces it across the field). */
@@ -309,7 +322,7 @@ public final class SetDressingBuilder {
         emitFlatQuad(v, idx, cursor, cx - h, Y_POND_WATER, cz - h, h * 2f, h * 2f,
                 0.13f, 0.30f, 0.52f, 0f, 1f, 0f);
         // Dirt rim ring framing the water, a hair above it so the edge reads.
-        float rimW = 0.5f;
+        float rimW = POND_RIM_W;
         float outer = h + rimW;
         float rr = 0.36f, rg = 0.25f, rb = 0.145f;
         emitFlatQuad(v, idx, cursor, cx - outer, Y_POND_RIM, cz - outer, outer * 2f, rimW, rr, rg, rb, 0f, 1f, 0f);

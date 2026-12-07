@@ -16,8 +16,9 @@ public final class FarmState {
      * v2: persists per-plot moisture and the produce inventory; v1 files are migrated on load
      * (watered -> saturated/dry soil, empty inventory). See {@code SaveData.toFarmState}.
      * v3: adds per-plot fertilized flag, quality-aware inventory entries, and fertilizer bag count.
+     * v4: adds the watering-can water level ({@link #canWater}); older files migrate to a full can.
      */
-    public static final int SAVE_VERSION = 3;
+    public static final int SAVE_VERSION = 4;
     public static final long WITHER_GRACE_SECONDS = 300;
 
     /** Hard cap per axis: the constructor rejects larger farms and {@link #expand()} stops here. */
@@ -52,6 +53,14 @@ public final class FarmState {
     public static final long FERTILIZER_BAG_PRICE = 40;
 
     /**
+     * Water units the watering can holds when full. Every successful {@link #water} consumes one;
+     * an empty can refuses to water until refilled at the pond ({@link #refillCan()}, free and
+     * instant). Calibration: 20 charges cover a focused early-game session (a wheat field's first
+     * rings) without micromanagement, while making the pond trip a real — if trivial — loop beat.
+     */
+    public static final int CAN_CAPACITY = 20;
+
+    /**
      * Current farm extent. NOT final: {@link #expand()} grows the farm by one ring on every side
      * (up to {@link #MAX_FARM_SIZE}) and reallocates {@link #plots}. Readers must not cache these
      * across an expand() call; the single-threaded input loop makes that a non-issue in practice.
@@ -75,6 +84,12 @@ public final class FarmState {
      * by one tier when applied via {@link #fertilize(int, int)}. Persisted in save v3.
      */
     public long fertilizerBags = 0;
+    /**
+     * Water units left in the watering can (0..{@link #CAN_CAPACITY}). Every successful
+     * {@link #water} consumes one; {@link #refillCan()} tops it back up at the pond.
+     * Persisted in save v4; older saves migrate to a full can.
+     */
+    public int canWater = CAN_CAPACITY;
     /**
      * Monotonic counter bumped by every state-changing sim action (plow/plant/water/harvest/
      * sell/expand, plus tick-driven ripen/wither and moisture-mirror transitions). Not serialized.
@@ -204,17 +219,35 @@ public final class FarmState {
     }
 
     /**
-     * Tops soil moisture up to {@link #MOISTURE_MAX}. Repeatable: re-watering a partially
-     * dry GROWING plot is allowed, but watering saturated soil (or any non-GROWING plot)
-     * is a no-op returning false. No timestamp surgery anymore — growth speed scales with
-     * moisture continuously in {@link #tick(long)} instead of the old one-shot 25% cut.
-     * nowMillis is unused (top-up is absolute) but kept for API stability.
+     * Tops soil moisture up to {@link #MOISTURE_MAX} using one unit of watering-can water.
+     * Repeatable: re-watering a partially dry GROWING plot is allowed, but watering saturated
+     * soil (or any non-GROWING plot) is a no-op returning false — and so is watering with an
+     * empty can ({@link #canWater} == 0), which the player refills at the pond via
+     * {@link #refillCan()}. The can charge is consumed ONLY on a successful watering: every
+     * refusal path leaves water, moisture and version untouched. No timestamp surgery — growth
+     * speed scales with moisture continuously in {@link #tick(long)}. nowMillis is unused
+     * (top-up is absolute) but kept for API stability.
      */
     public boolean water(int x, int z, long nowMillis) {
         Plot p = plot(x, z);
         if (p.state != PlotState.GROWING || p.moisture >= MOISTURE_MAX) return false;
+        if (canWater <= 0) return false; // empty can: refill at the pond first
         p.moisture = MOISTURE_MAX;
         p.watered = true;
+        canWater--;
+        version++;
+        return true;
+    }
+
+    /**
+     * Refill the watering can to {@link #CAN_CAPACITY} (the pond interaction). Returns false —
+     * with no mutation and no version bump — when the can is already full, so callers can tell
+     * "did refill" from "was already full" for feedback purposes. Free and instant by design:
+     * the cost of refilling is the walk to the pond, not coins.
+     */
+    public boolean refillCan() {
+        if (canWater >= CAN_CAPACITY) return false;
+        canWater = CAN_CAPACITY;
         version++;
         return true;
     }

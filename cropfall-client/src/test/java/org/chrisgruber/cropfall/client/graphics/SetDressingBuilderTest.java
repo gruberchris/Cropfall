@@ -98,6 +98,44 @@ class SetDressingBuilderTest {
         assertTrue(Math.abs(barn.cz()) + barn.halfZ() < apronHalf, "barn must sit on the apron");
     }
 
+    /**
+     * Tier-1 #1 refill click target: pointInPond must cover the whole visible pond (water surface
+     * PLUS its dirt rim) and nothing beyond it, and must follow the extent-derived pondRect across
+     * an expansion. The rim half-width is pinned here so emitter and hit test cannot drift apart.
+     */
+    @Test
+    void pointInPondCoversWaterAndRimButNothingBeyond() {
+        FarmState farm = new FarmState(8, 8, 500);
+        SetDressingBuilder.PondRect pond = SetDressingBuilder.pondRect(farm);
+        float outer = pond.half() + 0.5f; // water half-size + dirt rim width (emitter constant)
+
+        // Center and anywhere on the water or rim count (just-inside-the-edge probes: exact
+        // float equality at cx+outer is not associative, and clicks are continuous anyway).
+        assertTrue(SetDressingBuilder.pointInPond(farm, pond.cx(), pond.cz()));
+        assertTrue(SetDressingBuilder.pointInPond(farm, pond.cx() - pond.half(), pond.cz()), "water edge");
+        assertTrue(SetDressingBuilder.pointInPond(farm, pond.cx() + outer - 0.001f, pond.cz()), "outer rim");
+        assertTrue(SetDressingBuilder.pointInPond(farm, pond.cx(), pond.cz() - outer + 0.001f), "outer rim (z)");
+
+        // One epsilon beyond the rim on any axis does not.
+        assertFalse(SetDressingBuilder.pointInPond(farm, pond.cx() + outer + 0.01f, pond.cz()));
+        assertFalse(SetDressingBuilder.pointInPond(farm, pond.cx(), pond.cz() + outer + 0.01f));
+
+        // The plot grid itself is never "pond" (refill clicks cannot steal field clicks).
+        assertFalse(SetDressingBuilder.pointInPond(farm, 0f, 0f), "farm center is not the pond");
+
+        // Expansion re-centers the extent formula; the predicate must track the NEW footprint
+        // exactly (the pond moves one PITCH per axis, so boundaries shift with it).
+        FarmState grown = new FarmState(10, 10, 500);
+        SetDressingBuilder.PondRect moved = SetDressingBuilder.pondRect(grown);
+        assertNotEquals(pond.cx(), moved.cx(), "expansion re-centers the pond");
+        float grownOuter = moved.half() + 0.5f;
+        assertTrue(SetDressingBuilder.pointInPond(grown, moved.cx(), moved.cz()));
+        assertFalse(SetDressingBuilder.pointInPond(grown, moved.cx() + grownOuter + 0.01f, moved.cz()),
+                "expanded farm's rim boundary is checked against the moved pond");
+        // Purity: querying one extent never disturbs another's geometry.
+        assertTrue(SetDressingBuilder.pointInPond(farm, pond.cx(), pond.cz()));
+    }
+
     @Test
     void barnWindowsGlowWithNightFactor() {
         FarmState farm = new FarmState(8, 8, 500);

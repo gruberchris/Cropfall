@@ -398,15 +398,44 @@ class HudBuilderTest {
     // ---- Worst-case HUD saturation (pins HudBuilder.MAX_HUD_QUADS) ----
 
     /**
+     * Tier-1 #1 gauge tint thresholds: blue at/above half capacity, amber below half, alarm red
+     * at zero. The half boundary is inclusive-blue (exactly 10/20 reads "fine"), and defensive
+     * clamping keeps a corrupt negative level in the empty band instead of indexing garbage.
+     */
+    @Test
+    void canGaugeTintThresholds() {
+        int cap = FarmState.CAN_CAPACITY;
+        float[] blue = HudBuilder.canTint(cap);
+        assertEquals(0.30f, blue[0], 1e-6f); // saturated-soil blue
+        assertEquals(0.75f, blue[1], 1e-6f);
+        assertEquals(1.00f, blue[2], 1e-6f);
+
+        assertArrayEquals(blue, HudBuilder.canTint(cap / 2), "exactly half reads blue");
+        assertArrayEquals(blue, HudBuilder.canTint(cap - 1));
+
+        float[] amber = HudBuilder.canTint(cap / 2 - 1);
+        assertEquals(0.98f, amber[0], 1e-6f); // low amber
+        assertEquals(0.75f, amber[1], 1e-6f);
+        assertEquals(0.25f, amber[2], 1e-6f);
+        assertArrayEquals(amber, HudBuilder.canTint(1));
+
+        float[] red = HudBuilder.canTint(0);
+        assertEquals(0.95f, red[0], 1e-6f); // empty alarm red
+        assertEquals(0.35f, red[1], 1e-6f);
+        assertEquals(0.30f, red[2], 1e-6f);
+        assertArrayEquals(red, HudBuilder.canTint(-3), "corrupt negative levels clamp into the empty band");
+    }
+
+    /**
      * Honest reachable worst case, built entirely through the public sim API: max-extent farm,
      * ACT tool (longest pill label), PUMPKIN seed card (its longer name beats WHEAT's extra icon
      * quads), GROWING+NEEDS-WATER inspector on a freshly planted dry pumpkin at the far corner —
      * the only reachable dry state (moisture snaps to 0, so no bar fill quad; timer "7M 0S TO
      * READY") — and the sell panel open with every crop row + sell-all + fertilizer buy row.
-     * Measured 1709 quads after the weather badge / fertilizer integration (+236 over the 1473
-     * measured when the cap was raised 1600 -> 2048). (A forced moisture-24 "cue + fill" card
-     * measures ~24 more but is unreachable in play: 100->25 decay takes ~8100s while crops ripen
-     * within ~1680s.)
+     * Measured 1786 quads after the Tier-1 #1 watering-can gauge (+77 over the 1709 measured
+     * when the weather badge / fertilizer integration landed). (A forced moisture-24 "cue + fill"
+     * card measures ~24 more but is unreachable in play: 100->25 decay takes ~8100s while crops
+     * ripen within ~1680s.)
      */
     @Test
     void honestReachableWorstCaseStaysWithinHudBudget() {
@@ -432,16 +461,17 @@ class HudBuilderTest {
         int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
         assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
                 "honest worst case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
-        assertEquals(1709, quads,
+        assertEquals(1786, quads,
                 "HUD geometry changed — re-measure the worst case and update this pin"
                         + " (and MAX_HUD_QUADS headroom)");
     }
 
     /**
      * Absurd long-session numbers on the same structural skeleton: 10-digit coins and 6-digit
-     * stacks grow every count/price/total text. Measured 1825 quads after the weather badge /
-     * fertilizer integration (the old 1589 fit within 11 of the pre-2048 cap; Long-scale text
-     * overflowed 1600 outright). Must build cleanly under 2048. (An earlier direct-field-poke
+     * stacks grow every count/price/total text. Measured 1902 quads after the Tier-1 #1
+     * watering-can gauge (+77 over the 1825 measured when the weather badge / fertilizer
+     * integration landed; the old 1589 fit within 11 of the pre-2048 cap; Long-scale text
+     * overflowed 1600 outright). Must build cleanly under the cap. (An earlier direct-field-poke
      * variant measured one quad more: plant() deducts the seed cost, turning one coin '9' into a
      * '3', and this segment font draws '9' with one more rect than '3'.)
      */
@@ -469,7 +499,7 @@ class HudBuilderTest {
         int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
         assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
                 "absurd-numbers case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
-        assertEquals(1825, quads,
+        assertEquals(1902, quads,
                 "HUD geometry changed — re-measure the worst case and update this pin"
                         + " (and MAX_HUD_QUADS headroom)");
     }
@@ -532,7 +562,7 @@ class HudBuilderTest {
         int quads = mesh.vertices().length / (4 * FarmMeshBuilder.VERTEX_FLOATS);
         assertTrue(quads <= HudBuilder.MAX_HUD_QUADS,
                 "motion worst case emitted " + quads + " quads, budget is " + HudBuilder.MAX_HUD_QUADS);
-        assertEquals(3121, quads,
+        assertEquals(3198, quads,
                 "HUD geometry changed — re-measure the motion worst case and update this pin"
                         + " (and MAX_HUD_QUADS headroom)");
     }

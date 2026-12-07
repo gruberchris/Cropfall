@@ -17,7 +17,7 @@ import org.chrisgruber.cropfall.common.sim.Weather;
  * Procedural in-engine 2D HUD builder.
  * Generates orthographic screen-space quads for:
  * - Top status bar: Coins, Level & XP progress, Active Tool mode, and Day/Night Clock
- * - Bottom-left: Active Seed & Crop selector card
+ * - Bottom-left: Active Seed & Crop selector card + watering-can gauge (Tier-1 #1)
  * - Bottom-center: 5-slot interactive hotbar + Quick Controls legend strip
  * - Bottom-right: Selected Plot inspector card (status, crop, soil moisture + needs-water cue, timer, action prompt)
  * - Center overlay (only while open): Market sell panel with per-crop prices and click-to-sell rows
@@ -41,12 +41,13 @@ public final class HudBuilder {
      * <ul>
      *   <li>Honest reachable state (static HUD) — 64x64 farm, coins 12,345,678, level 99, ACT tool
      *       + PUMPKIN seed card, GROWING+NEEDS-WATER inspector at (63,63), sell panel with every
-     *       crop row — emits <b>1709</b> quads.</li>
+     *       crop row — emits <b>1786</b> quads.</li>
      *   <li>Absurd long-session numbers (static HUD) — coins 9,999,999,999 + stacks of 999,999 —
-     *       emit <b>1825</b>.</li>
+     *       emit <b>1902</b>.</li>
      *   <li>Motion worst case — the absurd skeleton plus max-length 'Q'-glyph toasts/labels and
-     *       all slot pulses live — emits <b>3121</b>; 3584 leaves ~15% headroom over it.</li>
+     *       all slot pulses live — emits <b>3198</b>; 3584 leaves ~12% headroom over it.</li>
      * </ul>
+     * (Tier-1 #1 added the watering-can gauge: a constant +77 quads across every case.)
      * Overflow can no longer surface as a raw ArrayIndexOutOfBoundsException: {@link #emitQuad2D}
      * tripwires with exact counts. Public because VulkanRenderer sizes its fixed buffers from this
      * plus {@code FarmMeshBuilder.MAX_SCENE_QUADS}; keep them in sync when touching either budget.
@@ -71,6 +72,20 @@ public final class HudBuilder {
 
     /** Bright alarm tone for the NEEDS WATER cue (distinct from the dry-end tint by context). */
     private static final float[] NEEDS_WATER_RGB = {1.00f, 0.42f, 0.18f};
+
+    /**
+     * Watering-can gauge tints: at/above half full reads cool blue (same hue as saturated soil),
+     * below half amber, empty the wither-red alarm. Pure so tests pin the thresholds.
+     */
+    private static final float[] CAN_TINT_LOW = {0.98f, 0.75f, 0.25f};
+    private static final float[] CAN_TINT_EMPTY = {0.95f, 0.35f, 0.30f};
+
+    /** Gauge tint for a water level: blue at/above half capacity, amber below, red at zero. */
+    static float[] canTint(int canWater) {
+        if (canWater <= 0) return CAN_TINT_EMPTY;
+        float frac = Math.min(1f, canWater / (float) FarmState.CAN_CAPACITY);
+        return frac >= 0.5f ? MOIST_TINT_WET : CAN_TINT_LOW;
+    }
 
     private HudBuilder() {}
 
@@ -233,6 +248,7 @@ public final class HudBuilder {
         // 2-4. Bottom row slides up into place during the intro; top bar and overlays do not.
         ySlide = bottomIntroSlide(introP);
         buildSeedCard(v, idx, cursor, screenW, screenH, input, farm);
+        buildCanGauge(v, idx, cursor, screenH, farm);
         buildHotbarAndControls(v, idx, cursor, screenW, screenH, input, farm, motion);
         buildPlotInspectorCard(v, idx, cursor, screenW, screenH, farm, input, nowMillis);
 
@@ -468,6 +484,42 @@ public final class HudBuilder {
                 emitRect(v, idx, cursor, cx - 8, cy - 4, 16, 12, 0.96f, 0.48f, 0.08f);
                 emitRect(v, idx, cursor, cx - 1, cy - 8, 3, 4, 0.35f, 0.55f, 0.18f);
             }
+        }
+    }
+
+    // ---- 2b. Bottom-Left (right of the seed card): Watering-Can Gauge ----
+
+    /**
+     * Tier-1 #1 watering-can readout: header, n/CAPACITY count and a fill bar, all tinted by
+     * {@link #canTint}. Sits immediately right of the seed card in the bottom-left resource
+     * cluster; clicking the world pond refills (wired in FarmGame). Empty reads as the alarm red
+     * — the denied-watering toast explains where to refill.
+     */
+    private static void buildCanGauge(float[] v, int[] idx, int[] cursor, int sh, FarmState farm) {
+        int cardX = 230; // seed card ends at 220 (x=20 + w=200); 10px gutter like the top bar's
+        int cardY = hotbarStartY(sh);
+        int cardW = 130;
+        int cardH = SLOT_H;
+
+        emitRect(v, idx, cursor, cardX, cardY, cardW, cardH, 0.09f, 0.11f, 0.16f);
+        emitBorder(v, idx, cursor, cardX, cardY, cardW, cardH, 2, 0.28f, 0.36f, 0.48f);
+
+        // Header strip, same style as the seed card's ("SEED [C] TO CYCLE").
+        emitRect(v, idx, cursor, cardX + 4, cardY + 4, cardW - 8, 18, 0.14f, 0.18f, 0.26f);
+        emitText(v, idx, cursor, "WATERING CAN", cardX + 10, cardY + 8, 10, 0.55f, 0.80f, 1.0f);
+
+        // Count readout + fill bar (trough always; fill only when water remains — an empty bar
+        // reads as bone dry, same convention as the inspector's moisture bar).
+        float[] tint = canTint(farm.canWater);
+        String count = farm.canWater + "/" + FarmState.CAN_CAPACITY;
+        emitText(v, idx, cursor, count, cardX + 12, cardY + 28, 15, tint[0], tint[1], tint[2]);
+
+        float frac = Math.min(1f, Math.max(0f, farm.canWater / (float) FarmState.CAN_CAPACITY));
+        int barX = cardX + 12;
+        int barW = cardW - 24;
+        emitRect(v, idx, cursor, barX, cardY + 52, barW, 6, 0.14f, 0.16f, 0.20f);
+        if (frac > 0f) {
+            emitRect(v, idx, cursor, barX, cardY + 52, barW * frac, 6, tint[0], tint[1], tint[2]);
         }
     }
 
